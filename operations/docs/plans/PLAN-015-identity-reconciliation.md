@@ -1431,3 +1431,48 @@ A competing writer waited about six seconds for one scoped move's tenant guard;
 the existing association writer accounted for about four seconds. Production
 load and genuine hypervisor UUID behavior were not measured. The rollout must
 verify migrations, service health, Job scheduling and automatic recovery.
+
+Milestone 4 production verification (2026-12-02): the user-requested
+reassessment Job completed in 595 seconds, applying 29 matched-identity moves
+and retaining 39 associations after inputs changed. The daily 1,440-minute
+schedule remains enabled and the v4 replay-safe recovery policy is registered.
+Operations and Jobs worker health checks reported healthy. Automatic retry of
+a committed move was verified in rehearsal; no production failure was induced.
+The approximately six-second tenant-guard hold in scoped rehearsal remains an
+operational consideration. Milestone 4 is complete.
+
+
+The Milestone 2 rollback-only overlap rehearsal exercised the cross-client
+repair database API, ownership projector and inventory writer on the isolated
+copy. The fixture used synthetic matching evidence on two existing source
+records with the same title. Merge and reversal succeeded. Current inventory
+was withheld while merged ownership was unresolved. The complete empty batch
+retired zero source rows despite the supplied source-record map. After reversal,
+the predecessor title returned under its original UUID, and the successor title
+incorrectly returned under its original UUID. The restricted ingest role could
+not run the writer in this harness, so the completed run used the rehearsal
+database role. Finding-history behavior was not independently verified. The
+transaction rolled back. Milestone 2 remains open.
+
+The local fix confirms omitted devices through Ninja's device-specific software
+endpoint before retiring source rows. The queue retains source-only change
+counts so the existing refresh can run. The rollback-only repeat used a
+simulated device API response and the rehearsal database role. The confirmed
+empty listing retired 109 rows for the successor. Reversal restored the
+predecessor title under its original UUID and did not republish the cleared
+successor title. Merged ownership was unresolved and current inventory was
+withheld at that stage. Finding-history and runtime-role checks remain open.
+
+The follow-up rollback-only rehearsal added a synthetic resolved installation
+finding tied to a legacy subject. The production history reader returned its
+archived context as operations_app after merge and reversal. The finding UUID,
+subject and client remained unchanged. The inventory writer used the database
+login observed on production ingest connections. The Ninja response was simulated.
+The merge left ownership unresolved and withheld current inventory. Reversal
+restored the predecessor UUID and kept the cleared successor title absent.
+The fix remains local.
+
+Release 0.144.48 (7306d331) was pushed to origin and the mirror. The automatic
+rollout installed it in the Jobs worker and ingest. Operations and Jobs worker
+reported healthy. There are no new migrations. The merge and reversal evidence
+is from the isolated rollback-only rehearsal with a simulated Ninja response.

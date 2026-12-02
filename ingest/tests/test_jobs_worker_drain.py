@@ -76,6 +76,55 @@ def test_contained_children_do_not_hold_up_shutdown(monkeypatch):
     assert list(children) == [child.run_id]
 
 
+def test_only_reviewed_fenced_identity_child_is_stopped_after_grace(monkeypatch):
+    stopped = []
+    process = SimpleNamespace(poll=lambda: None, kill=lambda: stopped.append(True))
+    identity = SimpleNamespace(
+        run_id=uuid4(), job_key="identity-reassessment", process=process,
+        ownership_lost=False, ownership_lost_at=None,
+    )
+    other = SimpleNamespace(
+        run_id=uuid4(), job_key="source-refresh", process=process,
+        ownership_lost=False, ownership_lost_at=None,
+    )
+    clock = {"now": 0.0}
+    monkeypatch.setattr(jobs_worker.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(
+        jobs_worker.operator_job_queue, "definition", lambda key: SimpleNamespace(kill_safe=True)
+    )
+
+    jobs_worker._mark_ownership_lost(identity)
+    assert stopped == []
+    clock["now"] = jobs_worker._FENCED_IDENTITY_GRACE_SECONDS
+    jobs_worker._mark_ownership_lost(identity)
+    jobs_worker._mark_ownership_lost(other)
+
+    assert identity.ownership_lost and other.ownership_lost
+    assert stopped == [True]
+
+
+def test_only_kill_safe_identity_child_is_stopped_at_deadline(monkeypatch):
+    stopped = []
+    process = SimpleNamespace(poll=lambda: None, kill=lambda: stopped.append(True))
+    child = SimpleNamespace(
+        run_id=uuid4(), job_key="identity-reassessment", process=process, started_at=0.0
+    )
+    job = SimpleNamespace(kill_safe=True, timeout_minutes=1)
+    monkeypatch.setattr(jobs_worker.operator_job_queue, "definition", lambda key: job)
+
+    assert not jobs_worker._stop_expired_identity(child, 64.0)
+    assert jobs_worker._stop_expired_identity(child, 65.0)
+    job.kill_safe = False
+    assert not jobs_worker._stop_expired_identity(child, 100.0)
+    assert stopped == [True]
+
+
+def test_identity_recovery_is_certified_for_supervisor_stop():
+    job = jobs_worker.operator_job_queue.definition("identity-reassessment")
+    assert job.kill_safe
+    assert job.handler_version == "identity-reassessment-v4"
+
+
 def test_a_failed_finish_stops_draining_so_the_run_is_fenced(monkeypatch):
     def boom(_child):
         raise RuntimeError("cannot record result")

@@ -53,10 +53,9 @@ Plan lifecycle belongs to the registry; other page baselines stay open.
 
 ## PLAN-015 — Identity reconciliation
 
-Revision v4 adds daily reassessment and automatic recovery. The restricted-role
-rehearsal covered committed recovery and a fleet apply; a competing writer
-waited about six seconds on a scoped move. [Details](docs/plans/PLAN-015-identity-reconciliation.md).
-**Next:** Verify the release, migrations 0437–0438, service health and schedule.
+Daily reassessment and automatic recovery are deployed. The empty-listing fix
+is deployed as 0.144.48 (7306d331). [Evidence and limits](docs/plans/PLAN-015-identity-reconciliation.md).
+**Next:** Review remaining PLAN-015 scope before further changes.
 
 ## PLAN-016 — Admin SQL explorer
 

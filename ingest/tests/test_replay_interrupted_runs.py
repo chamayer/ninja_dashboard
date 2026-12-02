@@ -90,3 +90,16 @@ def test_a_refused_request_is_rolled_back_alone_and_unknown_jobs_are_skipped(
     )
     assert count == 0 and admitted == []
     assert ("ROLLBACK TO SAVEPOINT replay_run", None) in cur.statements
+
+
+def test_identity_recovery_uses_its_restricted_retry_link(monkeypatch):
+    count, cur, admitted = _replay(
+        monkeypatch, [(INTERRUPTED, "identity-reassessment", "tenant:1", {})]
+    )
+    assert count == 1
+    link = next(
+        params for sql, params in cur.statements
+        if "operations.jobs_link_identity_recovery_v1" in sql
+    )
+    assert link == (1, NEW_RUN, INTERRUPTED)
+    assert admitted == [("identity-reassessment", NEW_RUN, "tenant:1")]

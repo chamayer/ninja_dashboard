@@ -667,8 +667,8 @@ do not open competing blueprints for the same work.
 - Source: operations/docs/plans/PLAN-015-identity-reconciliation.md
 - Section: PLAN-015 — Computer identity reconciliation
 - Related plans: PLAN-004 and PLAN-036 supply source-record and finding contracts. PLAN-045 owns client projection. Coordinate daily scheduling and affected readers with PLAN-056, and recovery with PLAN-037.
-- Resume gate: Verify the 0.144.47 rollout, migrations 0437–0438 and the daily schedule. A competing writer waited about six seconds for a scoped move in rehearsal; production load remains unmeasured.
-- Last checked: 2026-12-02 (committed recovery, scoped parity and a full-fleet rehearsal passed; see the plan for limits.)
+- Resume gate: Daily identity reassessment is deployed with automatic recovery. The Milestone 2 empty-listing fix is deployed in 0.144.48 (7306d331). Review remaining PLAN-015 scope before further work.
+- Last checked: 2026-12-02 (production reassessment completed in 595 seconds with 29 moves and 39 retained decisions. The isolated merge and reversal preserved finding history and kept the cleared title absent.)
 
 ## PLAN-016 — Admin read-only SQL explorer
 
