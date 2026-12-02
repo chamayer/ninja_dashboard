@@ -23,6 +23,7 @@ import collections
 import json
 import time
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from ingest import db, source_record_reassessment
@@ -75,6 +76,18 @@ _REASONS = {
 
 def _apply_move(cur: Any, tenant_id: int, entry: dict[str, Any]) -> bool:
     """Re-run the shared matcher and apply its current result."""
+    # Hold the same evidence fences as the reviewed reassessment path while
+    # rerunning the matcher. Busy fences defer the action to a later run.
+    cur.execute("SELECT operations.lock_identity_reference_data(%s)", (tenant_id,))
+    if not cur.fetchone()[0]:
+        return False
+    cur.execute("SELECT operations.lock_source_record_generation(%s)", (tenant_id,))
+    if cur.fetchone()[0] is None:
+        return False
+    cur.execute("SELECT operations.lock_source_record_subject(%s, %s)",
+                (tenant_id, entry["subject_id"]))
+    if not cur.fetchone()[0]:
+        return False
     rejected_serials = preview_identity_reconciliation._load_rejections(cur)
     cur.execute(
         """
@@ -161,8 +174,17 @@ def _apply_move(cur: Any, tenant_id: int, entry: dict[str, Any]) -> bool:
 
 
 def run(tenant_id: int = 1, *, changes_only: bool = False) -> dict[str, Any]:
+    return _run(tenant_id, changes_only=changes_only)
+
+
+def _run(
+    tenant_id: int, *, changes_only: bool, checkpoint: Callable[[], None] | None = None,
+    run_id: uuid.UUID | None = None, claim_token: uuid.UUID | None = None,
+) -> dict[str, Any]:
+    if claim_token is not None and run_id is None:
+        raise ValueError("A Job claim requires its run ID")
     report = source_record_reassessment.preview(tenant_id)
-    run_id = uuid.uuid4()
+    run_id = run_id or uuid.uuid4()
     counts: collections.Counter = collections.Counter()
     for entry in report["entries"]:
         decided = classify(entry)
@@ -171,17 +193,23 @@ def run(tenant_id: int = 1, *, changes_only: bool = False) -> dict[str, Any]:
         outcome, klass = decided
         if changes_only and outcome != "move":
             continue
+        if checkpoint is not None:
+            checkpoint()
         with db.findings_transaction(tenant_id) as cur:
+            if claim_token is not None:
+                cur.execute("SELECT operations.jobs_fence_identity_disposition_v1(%s, %s, %s)",
+                            (tenant_id, run_id, claim_token))
+                if not cur.fetchone()[0]:
+                    from ingest.operator_job_queue import JobCancellationRequested
+
+                    raise JobCancellationRequested("Cancellation requested by an operator.")
             applied = outcome == "move" and _apply_move(cur, tenant_id, entry)
             if outcome == "move" and not applied:
                 outcome, klass = "keep", klass + "_inputs_changed"
             cur.execute(
                 """
-                INSERT INTO operations.source_record_dispositions (
-                    tenant_id, run_id, subject_id, outcome, disposition_class, reason,
-                    previous_device_id, proposed_device_id, applied, evidence)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
-                ON CONFLICT (tenant_id, run_id, subject_id) DO NOTHING
+                SELECT operations.record_reassessment_disposition(
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
                 """,
                 (
                     tenant_id,
@@ -206,6 +234,8 @@ def run(tenant_id: int = 1, *, changes_only: bool = False) -> dict[str, Any]:
                 ),
             )
         counts[(outcome, klass)] += 1
+    if checkpoint is not None:
+        checkpoint()
     return {
         "run_id": str(run_id),
         "preview": report["summary"],

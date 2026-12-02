@@ -1415,3 +1415,19 @@ withdrawn hardware cannot establish a current contradiction. Multiple distinct
 long names matching one truncated name also require review even when they belong
 to one Computer. Synthetic PostgreSQL checks passed for withdrawn name and
 serial behavior; a synthetic cursor check covers ambiguous truncated names.
+
+
+## Milestone 4 release checkpoint — 2026-12-02
+
+Revision v4 runs daily reassessment with claim-fenced writes and automatic
+recovery. Migrations 0437–0438 add scoped reassessment and recovery access.
+The restricted-role rehearsal verified a committed move and automatic retry
+without a duplicate, rollback after real-child interruption, and a full fleet
+apply in 274.7 seconds (28 moves; nine rechecked and retained). Scoped parity
+covered conflicts, ownership deferral and operator exclusion; synthetic UUID
+matching and one historical lookup matched the normal reader. Production had
+no prior identity Jobs and was migrated through 0436 at the last check.
+A competing writer waited about six seconds for one scoped move's tenant guard;
+the existing association writer accounted for about four seconds. Production
+load and genuine hypervisor UUID behavior were not measured. The rollout must
+verify migrations, service health, Job scheduling and automatic recovery.

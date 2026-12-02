@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from psycopg import DatabaseError
-from psycopg.errors import RaiseException, UndefinedFunction
+from psycopg.errors import RaiseException, UndefinedFunction, UndefinedTable
 from psycopg_pool import PoolTimeout
 
 from ingest import db
@@ -86,23 +86,28 @@ def register_recovery_policies() -> None:
                 # made by this exact reviewed handler version, not just the
                 # current metadata digest; a handler-version change still
                 # deliberately requires a new recovery review.
-                cur.execute(
-                    """SELECT definition_digest
-                         FROM operations.job_definition_versions
-                        WHERE definition_key = %s AND handler_version = %s""",
-                    (job_key, definition(job_key).handler_version),
-                )
-                for (definition_digest,) in cur.fetchall():
-                    try:
+                cur.execute("SAVEPOINT recovery_policy")
+                try:
+                    cur.execute(
+                        """SELECT definition_digest
+                             FROM operations.v_jobs_recovery_definition_versions
+                            WHERE definition_key = %s AND handler_version = %s""",
+                        (job_key, definition(job_key).handler_version),
+                    )
+                    for (definition_digest,) in cur.fetchall():
                         cur.execute(
                             "SELECT operations.jobs_register_recovery_policy_v1(%s, %s, %s, %s)",
                             (1, job_key, definition_digest, evidence_summary),
                         )
-                    except Exception as exc:
-                        raise RuntimeError(
-                            f"Jobs recovery policy registration failed for {job_key}"
-                        ) from exc
-    except UndefinedFunction:
+                except (UndefinedFunction, UndefinedTable):
+                    cur.execute("ROLLBACK TO SAVEPOINT recovery_policy")
+                    return
+                except DatabaseError:
+                    cur.execute("ROLLBACK TO SAVEPOINT recovery_policy")
+                    log.warning("Jobs recovery policy registration was deferred for %s", job_key)
+                finally:
+                    cur.execute("RELEASE SAVEPOINT recovery_policy")
+    except (UndefinedFunction, UndefinedTable):
         return
 
 
@@ -153,21 +158,23 @@ def stop_runtime(runtime_kind: str, runtime_identity: uuid.UUID) -> bool:
 
 def reconcile_replay_safe_containment() -> int:
     """Release only holds backed by a durable, reviewed replay-safety policy."""
-    try:
-        with db.transaction() as cur:
-            cur.execute("SET LOCAL operations.tenant_id = 1")
-            cur.execute(
-                "SELECT operations.jobs_reconcile_replay_safe_containment_v1(%s)",
-                (1,),
-            )
-            released = int(cur.fetchone()[0])
-    except UndefinedFunction:
-        return 0
-    except Exception:
-        log.exception("Jobs replay-safe containment reconciliation failed")
-        return 0
+    released = 0
+    for function in (
+        "operations.jobs_reconcile_replay_safe_containment_v1",
+        "operations.jobs_assess_identity_capacity_recovery_v1",
+    ):
+        try:
+            with db.transaction() as cur:
+                cur.execute("SET LOCAL operations.tenant_id = 1")
+                cur.execute(f"SELECT {function}(%s)", (1,))
+                count = int(cur.fetchone()[0])
+            released += count
+        except UndefinedFunction:
+            continue
+        except Exception:
+            log.exception("Jobs replay-safe containment reconciliation failed for %s", function)
     if released:
-        log.warning("Jobs reconciled %d replay-safe contained run(s)", released)
+        log.warning("Jobs reconciled %d replay-safe run(s)", released)
     return released
 
 
@@ -176,14 +183,33 @@ _REPLAY_WINDOW_HOURS = 6
 _INTERRUPTED_REPLAY_SAFE_SQL = """
 SELECT run.id, run.job_key, run.scope_identity, run.request_payload
   FROM operations.operator_job_runs run
-  JOIN operations.job_recovery_assessments assessment
+  LEFT JOIN operations.v_jobs_recovery_assessments assessment
     ON assessment.tenant_id = run.tenant_id AND assessment.run_id = run.id
    AND assessment.recovery_mode = 'replay_safe'
+  LEFT JOIN operations.v_identity_recovery_policies identity_policy
+    ON identity_policy.tenant_id = run.tenant_id AND identity_policy.definition_key = run.job_key
+   AND identity_policy.definition_digest = run.definition_digest
+   AND identity_policy.recovery_mode = 'replay_safe'
+  LEFT JOIN operations.v_jobs_recovery_definition_versions identity_version
+    ON identity_version.definition_key = run.job_key
+   AND identity_version.definition_digest = run.definition_digest
  WHERE run.tenant_id = %s
-   AND run.status = 'stalled' AND run.terminal_reason = 'worker_interrupted'
-   AND run.completed_at > now() - %s * interval '1 hour'
-   -- Once only: a replay that is interrupted again waits for an administrator.
-   AND run.trigger_kind <> 'recovery'
+   AND (run.job_key <> 'identity-reassessment' OR run.cancellation_requested_at IS NULL)
+   AND (run.job_key <> 'identity-reassessment'
+        OR identity_version.handler_version = 'identity-reassessment-v4')
+   AND ((run.status = 'stalled' AND assessment.run_id IS NOT NULL
+         AND (run.terminal_reason = 'worker_interrupted'
+              OR (run.job_key = 'identity-reassessment' AND run.terminal_reason = 'timeout')))
+        OR (run.status = 'failed' AND run.job_key = 'identity-reassessment'
+            AND identity_policy.definition_digest IS NOT NULL
+            AND run.completed_at <= now() - interval '5 minutes'))
+   AND (run.completed_at > now() - %s * interval '1 hour'
+        OR run.job_key = 'identity-reassessment')
+   -- Identity retries remain automatic after repeated interruptions, with a
+   -- delay to avoid a tight loop. Other Jobs retain their one-replay policy.
+   AND (run.trigger_kind <> 'recovery'
+        OR (run.job_key = 'identity-reassessment'
+            AND run.completed_at <= now() - interval '5 minutes'))
    AND NOT EXISTS (SELECT 1 FROM operations.operator_job_runs retry
                     WHERE retry.tenant_id = run.tenant_id AND retry.retry_of_run_id = run.id)
    -- A later run of the same work (the next schedule) already covers it.
@@ -197,14 +223,15 @@ SELECT run.id, run.job_key, run.scope_identity, run.request_payload
 
 
 def replay_interrupted_runs() -> int:
-    """Request again the replay-safe runs a worker restart interrupted.
+    """Request recovery for reviewed Jobs after eligible terminal outcomes.
 
     ``reconcile_replay_safe_containment`` releases their claims; without a new
     request the work and everything it would admit (a source refresh admits
     the resolver and evaluators) waits for the next schedule. Only reviewed
     replay-safe definitions qualify (``REPLAY_SAFE_RECOVERY_EVIDENCE``,
-    ADR-0024), each run is replayed at most once, and the request identity is
-    derived from the interrupted run so a repeated call is idempotent.
+    ADR-0024). Each failed or stalled run gets at most one successor. Identity
+    recovery successors can themselves be retried after a delay; explicitly
+    cancelled identity runs are excluded.
     """
     replayed = 0
     try:
@@ -238,14 +265,17 @@ def replay_interrupted_runs() -> int:
                         ),
                     )
                     new_run_id = cur.fetchone()[0]
-                    cur.execute(
-                        "SELECT operations.jobs_link_retry_v1(%s, %s, %s)",
-                        (1, new_run_id, run_id),
-                    )
+                    link_api = ("operations.jobs_link_identity_recovery_v1"
+                                if job.key == "identity-reassessment"
+                                else "operations.jobs_link_retry_v1")
+                    cur.execute(f"SELECT {link_api}(%s, %s, %s)", (1, new_run_id, run_id))
                     _admit_workflow(cur, job.key, new_run_id, scope_identity)
-                except RaiseException:
-                    # Refused by the Jobs API (e.g. an equivalent run is queued).
+                except DatabaseError:
+                    # A refused or unavailable recovery must not prevent other
+                    # eligible Jobs from being processed in this cycle.
                     cur.execute("ROLLBACK TO SAVEPOINT replay_run")
+                    cur.execute("RELEASE SAVEPOINT replay_run")
+                    log.warning("Jobs recovery request was deferred for %s", job.key)
                     continue
                 cur.execute("RELEASE SAVEPOINT replay_run")
                 replayed += 1
@@ -771,7 +801,7 @@ class V1JobProgress:
         self._record(stage, detail)
 
     def heartbeat(self) -> None:
-        self._record(None, None)
+        self._record(None, None, bounded_wait=True)
 
     def count(self, done: int, total: int | None, unit: str) -> None:
         """Record how far the run is (done of total, in ``unit``) for the Jobs pages.
@@ -811,10 +841,12 @@ class V1JobProgress:
             )
             return bool(cur.fetchone()[0])
 
-    def _record(self, stage: str | None, detail: str | None) -> None:
+    def _record(self, stage: str | None, detail: str | None, *, bounded_wait: bool = False) -> None:
         try:
             with db.transaction() as cur:
                 cur.execute("SET LOCAL operations.tenant_id = 1")
+                if bounded_wait:
+                    cur.execute("SET LOCAL lock_timeout = '2s'")
                 cur.execute(
                     "SELECT operations.jobs_record_v1_progress(%s, %s, %s, %s, %s)",
                     (1, self.job_id, self.claim_token, stage, detail),
@@ -912,6 +944,7 @@ def _finish_v1(
 ) -> None:
     with db.transaction() as cur:
         cur.execute("SET LOCAL operations.tenant_id = 1")
+        cur.execute("SET LOCAL lock_timeout = '2s'")
         cur.execute(
             "SELECT operations.jobs_finish_v1(%s, %s, %s, %s, %s, %s, %s::jsonb)",
             (1, job_id, claim_token, status, rows, error, json.dumps(result or {})),
@@ -921,6 +954,7 @@ def _finish_v1(
 def _finish_cancelled_v1(job_id: Any, claim_token: uuid.UUID) -> None:
     with db.transaction() as cur:
         cur.execute("SET LOCAL operations.tenant_id = 1")
+        cur.execute("SET LOCAL lock_timeout = '2s'")
         cur.execute(
             "SELECT operations.jobs_finish_cancelled_v1(%s, %s, %s)",
             (1, job_id, claim_token),
@@ -931,6 +965,7 @@ def _interrupt_v1(job_id: Any, claim_token: uuid.UUID, reason: str) -> bool:
     """Fence an interrupted child and retain its claims for manual review."""
     with db.transaction() as cur:
         cur.execute("SET LOCAL operations.tenant_id = 1")
+        cur.execute("SET LOCAL lock_timeout = '2s'")
         cur.execute(
             "SELECT operations.jobs_interrupt_v1(%s, %s, %s, %s)",
             (1, job_id, claim_token, reason[:500]),
@@ -944,7 +979,14 @@ def _execute(job_key: str, progress: V1JobProgress) -> int | JobExecutionResult 
     Importing main here avoids its startup import cycle. The direct lower-level
     functions intentionally raise, allowing the durable record to show failure.
     """
-    from ingest import cmdb_findings, main, platform_findings, runlog, source_records
+    from ingest import (
+        cmdb_findings,
+        main,
+        platform_findings,
+        runlog,
+        source_record_dispositions,
+        source_records,
+    )
     from ingest.intel import (
         abusech,
         capability_match,
@@ -999,6 +1041,13 @@ def _execute(job_key: str, progress: V1JobProgress) -> int | JobExecutionResult 
         "resolver": (
             "Resolving computer identity",
             lambda: main.run_identity_resolver_once(),
+        ),
+        "identity-reassessment": (
+            "Reassessing current Computer associations",
+            lambda: JobExecutionResult(result=source_record_dispositions._run(
+                1, changes_only=True, run_id=progress.job_id, claim_token=progress.claim_token,
+                checkpoint=lambda: progress.update("Reassessing current Computer associations"),
+            )),
         ),
         "computer-client-ownership": (
             "Reconciling changed Computer ownership",

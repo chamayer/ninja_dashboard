@@ -2,6 +2,12 @@
 
 All notable changes in this project follow [Semantic Versioning](https://semver.org/).
 
+## [0.144.47] — 2026-12-02 — Reassess Computer identity daily
+
+- Reassess active source-record associations daily, with audited changes and
+  automatic recovery after interrupted or failed identity Jobs.
+- Add migrations 0437–0438 for scoped reassessment and recovery authorities.
+
 ## [0.144.46] — 2026-11-23 — Fix Ninja record supersession
 
 - Revalidate the remaining Ninja records between predecessor retirements so

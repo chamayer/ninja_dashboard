@@ -21,6 +21,16 @@ software classification. All other interrupted work remains contained and is
 escalated. Source-specific identifiers and customer data do not belong in the
 shared registry or checked-in evidence.
 
+### Identity reassessment recovery (PLAN-015)
+
+Identity reassessment v4 fences each association and its audit with the Job
+claim in the same transaction. Failed, timed-out, and repeatedly interrupted
+runs recover automatically with bounded retry delay and deduplicated lineage.
+Explicit cancellation is not retried. A bounded control path stops the fenced
+child on ownership loss or deadline; earlier unfenced revisions are not replayed.
+A committed scoped retry and real-child interruption were rehearsed, with the
+limits and production checks recorded in the PLAN-015 plan.
+
 ## Verified starting point
 
 At repository baseline `e6bc64b`:

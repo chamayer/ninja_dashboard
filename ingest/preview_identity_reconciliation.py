@@ -20,10 +20,10 @@ from uuid import UUID
 from ingest import db
 from ingest.identity.matching import (
     MatchPreview,
+    _PreviewNameBatch,
     _identity_exclusions,
+    _preview_match_with_name_batch,
     load_identity_match_policies,
-    preview_match,
-    record_name_short,
 )
 
 
@@ -115,6 +115,45 @@ def _load_rejections(cur: Any) -> frozenset[str]:
     return frozenset(row[0] for row in cur.fetchall())
 
 
+def _with_client_evidence(cur: Any, tenant_id: int, rows: list, index: int) -> list[tuple]:
+    """Resolve independent source clients in bounded batches in this snapshot."""
+    clients = {}
+    observation_ids = [row[0] for row in rows]
+    for offset in range(0, len(observation_ids), 5000):
+        batch = observation_ids[offset:offset + 5000]
+        cur.execute(
+            "SELECT observation_id, client_id "
+            "FROM operations.computer_client_independent_evidence_batch(%s, %s::uuid[])",
+            (tenant_id, batch),
+        )
+        resolved = dict(cur.fetchall())
+        if set(resolved) != set(batch):
+            raise RuntimeError("independent client evidence batch is incomplete")
+        clients.update(resolved)
+    return [(*row[:index], clients[row[0]], *row[index + 1:]) for row in rows]
+
+
+def _preview_names(cur: Any, records: list[tuple]) -> list[str]:
+    """Normalize preview input names in bounded batches in the caller's snapshot."""
+    result = []
+    for start in range(0, len(records), 500):
+        batch = records[start:start + 500]
+        cur.execute(
+            """
+            SELECT forms.name_short
+              FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[])
+                   WITH ORDINALITY AS input(platform, entity_type, name, domain, ordinal)
+              LEFT JOIN LATERAL operations.record_name_forms(
+                  input.platform, input.entity_type, input.name, input.domain
+              ) forms ON input.name IS NOT NULL AND input.name <> ''
+             ORDER BY input.ordinal
+            """,
+            tuple([record[i] for record in batch] for i in range(4)),
+        )
+        result.extend(row[0] or "" for row in cur.fetchall())
+    return result
+
+
 def _run_in_snapshot(
     cur: Any, tenant_id: int, *, subject_ids: list[UUID] | None = None,
     universal: bool = False, assess_globally: bool = False,
@@ -128,7 +167,7 @@ def _run_in_snapshot(
         SELECT eo.observation_id, eo.source_instance_id, eo.external_namespace,
                eo.parent_external_namespace, eo.parent_external_id, eo.external_id,
                eo.device_id, eo.active, eo.entity_type, eo.platform, eo.entity_key,
-               operations.computer_client_independent_evidence(eo.tenant_id, eo.observation_id),
+               NULL::uuid AS independent_client_id,
                eo.canonical_data, subject.id
           FROM operations.entity_observation_current eo
           LEFT JOIN operations.source_record_subjects subject
@@ -148,12 +187,43 @@ def _run_in_snapshot(
         """,
         (tenant_id, identity_types, subject_ids, subject_ids),
     )
-    rows = cur.fetchall()
+    rows = _with_client_evidence(cur, tenant_id, cur.fetchall(), 11)
     exclusions = _identity_exclusions(
         cur, tenant_id, [{"id": row[13], "observation_id": row[0]} for row in rows if row[13]]
     )
+    names = _preview_names(cur, [
+        (row[9], row[8], ((row[12] or {}).get("hostname") or (row[12] or {}).get("guest_name"))
+         if row[7] and row[5] and row[13] is not None else None,
+         (row[12] or {}).get("domain") if row[7] and row[5] and row[13] is not None else None)
+        for row in rows
+    ])
+    name_pool = _PreviewNameBatch(cur, tenant_id, names, identity_types) if len(names) <= 30000 else None
     entries: list[PreviewEntry] = []
-    for row in rows:
+    for index, (row, hostname) in enumerate(zip(rows, names, strict=True)):
+        if index % 1000 == 0:
+            pool_rows = rows[index:index + 1000]
+            evidence_pool = _PreviewNameBatch(
+                cur, tenant_id, names[index:index + 1000], identity_types,
+                (item[6] for item in pool_rows),
+                (((item[12] or {}).get("serial_number"), (item[12] or {}).get("vm_uuid"))
+                 if item[7] and item[5] and item[13] is not None else (None, None) for item in pool_rows),
+                ((item[9], item[1], *item[2:6]) for item in pool_rows
+                 if item[7] and item[5] and item[13] is not None),
+                observation_ids=(observation for item in pool_rows if item[13] is not None
+                                 for observation in exclusions[item[13]]),
+            )
+        if index % 100 == 0:
+            name_batch = _PreviewNameBatch(
+                cur, tenant_id, names[index:index + 100], identity_types,
+                (item[6] for item in rows[index:index + 100]),
+                (((item[12] or {}).get("serial_number"), (item[12] or {}).get("vm_uuid"))
+                 if item[7] and item[5] and item[13] is not None else (None, None)
+                 for item in rows[index:index + 100]),
+                ((item[9], item[1], *item[2:6]) for item in rows[index:index + 100]
+                 if item[7] and item[5] and item[13] is not None),
+                name_pool=name_pool,
+                evidence_pool=evidence_pool,
+            )
         (
             observation_id, source_instance_id, external_namespace,
             parent_external_namespace, parent_external_id, external_id,
@@ -203,15 +273,8 @@ def _run_in_snapshot(
                 )
             )
             continue
-        hostname = record_name_short(
-            cur,
-            platform,
-            entity_type,
-            data.get("hostname") or data.get("guest_name"),
-            data.get("domain"),
-        )
-        preview = preview_match(
-            cur,
+        preview = _preview_match_with_name_batch(
+            name_batch,
             tenant_id=tenant_id,
             source_name=platform,
             external_id=entity_key,

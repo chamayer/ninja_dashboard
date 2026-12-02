@@ -340,6 +340,22 @@ _RAW_DEFINITIONS = (
         schedule_ids=("identity_resolver_cycle",),
     ),
     JobDefinition(
+        "identity-reassessment",
+        "Daily identity reassessment",
+        "Reassess current Computer associations and apply eligible changes.",
+        "maintenance",
+        "service",
+        "",
+        "identity_reassessment",
+        "run_log",
+        "ingest.source_record_dispositions._run",
+        run_all=False,
+        schedule_ids=("identity_reassessment_cycle",),
+        handler_version="identity-reassessment-v4",
+        retry_policy="automatic_recovery",
+        kill_safe=True,
+    ),
+    JobDefinition(
         "computer-client-ownership",
         "Computer client ownership",
         "Reconcile changed Computer client ownership after source and identity updates.",
@@ -667,6 +683,11 @@ _RAW_DEFINITIONS = (
 # change the historical definition that admitted that run.
 REPLAY_SAFE_RECOVERY_EVIDENCE = MappingProxyType(
     {
+        "identity-reassessment": (
+            "Identity reassessment rechecks current evidence and commits each "
+            "association with its audit. A transaction-held Job claim fence prevents "
+            "stale workers from writing after interruption; replay reassesses current state."
+        ),
         "computer-client-ownership": (
             "Changed Computer ownership reconciliation reads local evidence and "
             "projects each Computer atomically. Dirty inputs are drained without "
@@ -860,6 +881,7 @@ _SCHEDULE_DEFINITIONS = (
         "ninja_enrichment_cycle", "ninja-enrichment", "PATCH_INGEST_SCHEDULE_HOURS"
     ),
     ScheduleDefinition("identity_resolver_cycle", "resolver", "constant:30", "minutes"),
+    ScheduleDefinition("identity_reassessment_cycle", "identity-reassessment", "constant:24"),
     ScheduleDefinition(
         "computer_client_ownership_cycle",
         "computer-client-ownership",
@@ -1015,6 +1037,8 @@ _RESOURCE_KEYS_BY_DEFINITION: dict[str, tuple[str, ...]] = {
     "platform-evaluate": ("tenant:{tenant_id}:platform-findings",),
     "cmdb-evaluate": ("tenant:{tenant_id}:cmdb-findings",),
     "resolver": ("tenant:{tenant_id}:identity-state",),
+    # Each change uses the existing transaction-held tenant and evidence guards.
+    "identity-reassessment": (),
     # Ownership batches use the tenant transaction guard. A whole-job identity
     # lock would put dirty reconciliation back behind a long resolver run.
     "computer-client-ownership": (),
@@ -1081,6 +1105,7 @@ _CAPACITY_KEYS_BY_DEFINITION: dict[str, tuple[str, ...]] = {
     "platform-evaluate": ("capacity:processing",),
     "cmdb-evaluate": ("capacity:processing",),
     "resolver": ("capacity:processing",),
+    "identity-reassessment": ("capacity:processing",),
     "computer-client-ownership": (),
     "computer-client-ownership-sweep": (),
     "intel-kev": (),
@@ -1366,6 +1391,7 @@ _SYSTEM_SERVICE_KEYS = frozenset(
         "run-log-recovery",
         "platform-health-evaluate",
         "source-record-assess",
+        "identity-reassessment",
         "computer-client-ownership",
         "computer-client-ownership-sweep",
         "software-enqueue-orgs",

@@ -40,10 +40,11 @@ from ingest import db, preview_identity_reconciliation
 from ingest.identity.matching import (
     OwnershipMatchDeferred,
     MATCHER_RULE_REVISION,
+    _PreviewNameBatch,
     _identity_exclusions,
     _resolve_match,
+    _preview_match_with_name_batch,
     load_identity_match_policies,
-    preview_match,
     record_name_short,
 )
 from shared.findings_contract import guard_findings_writes
@@ -101,7 +102,7 @@ def _unattached(
     cur.execute(
         """
         SELECT o.observation_id, o.source_instance_id, o.entity_type, o.platform,
-               o.entity_key, operations.computer_client_independent_evidence(o.tenant_id, o.observation_id),
+               o.entity_key, NULL::uuid AS independent_client_id,
                o.canonical_data, s.id, s.input_version,
                s.association_version, s.external_namespace, s.parent_external_namespace,
                s.parent_external_id, s.external_id
@@ -116,13 +117,18 @@ def _unattached(
         """,
         (tenant_id, identity_types, subject_ids, subject_ids),
     )
-    rows = cur.fetchall()
+    rows = preview_identity_reconciliation._with_client_evidence(cur, tenant_id, cur.fetchall(), 5)
     exclusions = _identity_exclusions(
         cur, tenant_id,
         [{"id": row[7], "observation_id": row[0]} for row in rows],
     )
+    names = preview_identity_reconciliation._preview_names(cur, [
+        (row[3], row[2], (row[6] or {}).get("hostname") or (row[6] or {}).get("guest_name"),
+         (row[6] or {}).get("domain")) for row in rows
+    ])
+    name_pool = _PreviewNameBatch(cur, tenant_id, names, identity_types) if len(names) <= 30000 else None
     entries = []
-    for (
+    for index, ((
         observation_id,
         source_instance_id,
         entity_type,
@@ -137,17 +143,28 @@ def _unattached(
         parent_external_namespace,
         parent_external_id,
         external_id,
-    ) in rows:
+    ), hostname) in enumerate(zip(rows, names, strict=True)):
+        if index % 1000 == 0:
+            pool_rows = rows[index:index + 1000]
+            evidence_pool = _PreviewNameBatch(
+                cur, tenant_id, names[index:index + 1000], identity_types,
+                hardware=(((item[6] or {}).get("serial_number"), (item[6] or {}).get("vm_uuid"))
+                          for item in pool_rows),
+                sources=((item[3], item[1], *item[10:14]) for item in pool_rows),
+                observation_ids=(observation for item in pool_rows for observation in exclusions[item[7]]),
+            )
+        if index % 100 == 0:
+            name_batch = _PreviewNameBatch(
+                cur, tenant_id, names[index:index + 100], identity_types,
+                hardware=(((item[6] or {}).get("serial_number"), (item[6] or {}).get("vm_uuid"))
+                          for item in rows[index:index + 100]),
+                sources=((item[3], item[1], *item[10:14]) for item in rows[index:index + 100]),
+                name_pool=name_pool,
+                evidence_pool=evidence_pool,
+            )
         data = data or {}
-        hostname = record_name_short(
-            cur,
-            platform,
-            entity_type,
-            data.get("hostname") or data.get("guest_name"),
-            data.get("domain"),
-        )
-        preview = preview_match(
-            cur,
+        preview = _preview_match_with_name_batch(
+            name_batch,
             tenant_id=tenant_id,
             source_name=platform,
             external_id=entity_key,

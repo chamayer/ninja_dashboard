@@ -30,6 +30,7 @@ import re
 import time
 import uuid
 from collections import defaultdict
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
@@ -48,7 +49,7 @@ from shared.identity_evidence import (
 log = logging.getLogger(__name__)
 
 # Bump whenever matching, candidate qualification, or source exclusions change.
-MATCHER_RULE_REVISION = "plan-015-matcher.11"
+MATCHER_RULE_REVISION = "plan-015-matcher.12"
 _MATCHERS = frozenset(
     {"source_identity", "serial", "vm_uuid", "hostname_mac", "hostname"}
 )
@@ -86,6 +87,23 @@ def _source_record_parameters(source_name, source_instance_id, external_id, sour
         source_identity_key[0] if source_identity_key is not None else None,
         external_id, *(source_identity_key or ("", "", "", "")),
     )
+
+
+def _source_record_included(platform, instance, entity_key, record_key,
+                            source_name, source_instance_id, external_id, source_identity_key):
+    """Mirror the SQL NOT predicate, including SQL NULL comparison behavior."""
+    def sql_equal(left, right):
+        return None if left is None or right is None else left == right
+
+    platform_equal = sql_equal(platform, source_name)
+    instance_equal = True if source_instance_id is None else sql_equal(instance, source_instance_id)
+    if source_identity_key is None or source_identity_key[0] is None:
+        key_equal = sql_equal(entity_key, external_id)
+    else:
+        parts = [sql_equal(left, right) for left, right in zip(record_key, source_identity_key, strict=True)]
+        key_equal = False if False in parts else (None if None in parts else True)
+    # WHERE retains a row only when NOT (platform AND instance AND key) is true.
+    return False in (platform_equal, instance_equal, key_equal)
 
 
 def _identity_mac_sql(column: str) -> str:
@@ -162,6 +180,9 @@ class NinjaRecordSlotOccupied(OwnershipMatchDeferred):
 
 def _ninja_association_guards_present(cur):
     """Allow ingest to start before the Operations migration is applied."""
+    batch = _preview_name_batch.get()
+    if batch is not None and batch.cur is cur:
+        return batch.ninja_guards_present()
     cur.execute(
         "SELECT to_regprocedure("
         "'operations.ninja_record_is_superseded(bigint, uuid, text, text, text, text)') IS NOT NULL"
@@ -170,6 +191,11 @@ def _ninja_association_guards_present(cur):
 
 
 def _is_superseded_ninja_record(cur, tenant_id, source_instance_id, source_identity_key):
+    batch = _preview_name_batch.get()
+    if batch is not None and batch.cur is cur and batch.tenant_id == tenant_id:
+        result = batch.source_facts("Ninja", source_instance_id, source_identity_key)
+        if result is not None:
+            return result[1]
     cur.execute(
         "SELECT operations.ninja_record_is_superseded(%s, %s, %s, %s, %s, %s)",
         (tenant_id, source_instance_id, *source_identity_key),
@@ -226,10 +252,19 @@ class _AmbiguousNameEvidence(Exception):
 
 def _scope_candidates(cur, tenant_id, client_id, candidates, *, lock):
     """Keep only current-client candidates; defer unresolved ownership."""
-    scopes = current_client_scopes(cur, tenant_id, candidates, lock=lock)
+    scopes = _match_client_scopes(cur, tenant_id, candidates, lock=lock)
     if scopes is None:
         raise OwnershipMatchDeferred()
     return [device_id for device_id, effective in scopes.items() if effective == client_id]
+
+
+def _match_client_scopes(cur, tenant_id, candidates, *, lock):
+    batch = _preview_name_batch.get()
+    if not lock and batch is not None and batch.cur is cur and batch.tenant_id == tenant_id:
+        covered, scopes = batch.client_scopes(candidates)
+        if covered:
+            return scopes
+    return current_client_scopes(cur, tenant_id, candidates, lock=lock)
 
 
 def load_identity_match_policies(
@@ -517,7 +552,7 @@ def _resolve_match(
                 raise
             if not candidates:
                 continue
-        elif not machine_scope and current_client_scopes(cur, tenant_id, candidates, lock=not trace) is None:
+        elif not machine_scope and _match_client_scopes(cur, tenant_id, candidates, lock=not trace) is None:
             # A source-identity or other unscoped proof must not bypass the
             # ownership transition fence when the association is written.
             if trace:
@@ -527,21 +562,28 @@ def _resolve_match(
             source_report_loaded = True
             if hostname and entity_type.startswith("agent.") and not source_roaming:
                 if source_seen_at is None and source_instance_id is not None and source_identity_key is not None:
-                    cur.execute(
-                        """
-                        SELECT eo.last_seen_at
-                          FROM operations.entity_observation_current eo
-                          LEFT JOIN operations.v_device_source_record_lifecycle_current lc
-                            ON lc.observation_id = eo.observation_id
-                         WHERE eo.tenant_id = %s AND eo.source_instance_id = %s AND eo.active
-                           AND (eo.external_namespace, eo.parent_external_namespace,
-                                eo.parent_external_id, eo.external_id) = (%s, %s, %s, %s)
-                           AND coalesce(lc.record_lifecycle, '') <> 'archived'
-                        """,
-                        (tenant_id, source_instance_id, *source_identity_key),
-                    )
-                    row = cur.fetchone()
-                    source_seen_at = row[0] if row else None
+                    batch = _preview_name_batch.get()
+                    covered, seen = ((batch.seen_fact(source_name, source_instance_id, source_identity_key))
+                                     if batch is not None and batch.cur is cur and batch.tenant_id == tenant_id
+                                     else (False, None))
+                    if covered:
+                        source_seen_at = seen
+                    else:
+                        cur.execute(
+                            """
+                            SELECT eo.last_seen_at
+                              FROM operations.entity_observation_current eo
+                              LEFT JOIN operations.v_device_source_record_lifecycle_current lc
+                                ON lc.observation_id = eo.observation_id
+                             WHERE eo.tenant_id = %s AND eo.source_instance_id = %s AND eo.active
+                               AND (eo.external_namespace, eo.parent_external_namespace,
+                                    eo.parent_external_id, eo.external_id) = (%s, %s, %s, %s)
+                               AND coalesce(lc.record_lifecycle, '') <> 'archived'
+                            """,
+                            (tenant_id, source_instance_id, *source_identity_key),
+                        )
+                        row = cur.fetchone()
+                        source_seen_at = row[0] if row else None
                 if source_seen_at is not None:
                     source_report = ((source_name, entity_type, hostname,
                                       record_serial, record_vm_uuid, source_seen_at),)
@@ -588,7 +630,7 @@ def _resolve_match(
                     scoped = _scope_candidates(cur, tenant_id, client_id, usable, lock=not trace)
                     if len(scoped) != len(usable):
                         raise OwnershipMatchDeferred()
-                elif current_client_scopes(cur, tenant_id, usable, lock=not trace) is None:
+                elif _match_client_scopes(cur, tenant_id, usable, lock=not trace) is None:
                     raise OwnershipMatchDeferred()
             except OwnershipMatchDeferred:
                 if trace:
@@ -636,7 +678,10 @@ def _resolve_match(
                 return MatchPreview(None, tuple(attempts))
             compared["matched_report"] = report
         ninja_slot_occupied = False
-        if has_ninja_guards:
+        # These two report builders do not consume this advisory flag. Their
+        # writer still performs the normal slot check when it rematches.
+        report_only = trace and _preview_name_batch.get() is not None
+        if has_ninja_guards and not report_only:
             cur.execute(
                 "SELECT operations.ninja_computer_slot_occupied(%s, %s, %s, %s, %s, %s, %s)",
                 (tenant_id, chosen, source_instance_id, *source_identity_key),
@@ -722,6 +767,18 @@ def _identifier_report(
     source_name, source_instance_id, external_id, source_identity_key,
 ):
     """Identify the current source report used for an identifier match."""
+    batch = _preview_name_batch.get()
+    if batch is not None and batch.cur is cur and batch.tenant_id == tenant_id:
+        covered, row = batch.hardware_report(
+            device_id, matcher, value, excluded, source_name, source_instance_id,
+            external_id, source_identity_key, identity_types,
+        )
+        if covered:
+            if row is None:
+                return None
+            return {"observation_id": str(row[0]), "reporting_source": row[1],
+                    "reporting_source_instance_id": str(row[2]) if row[2] else None,
+                    "field_origin": "unknown"}
     field = "serial_number" if matcher == "serial" else "vm_uuid"
     cur.execute(
         """
@@ -768,6 +825,11 @@ def _is_roaming(
 ) -> bool:
     if source_instance_id is None:
         return True
+    batch = _preview_name_batch.get()
+    if batch is not None and batch.cur is cur and batch.tenant_id == tenant_id:
+        result = batch.roaming_fact(source_name, source_instance_id, external_id)
+        if result is not None:
+            return result
     cur.execute(
         """
         SELECT 1 FROM operations.identity_roaming_records rr
@@ -840,6 +902,14 @@ def _candidates(
         )
         return [row[0] for row in cur.fetchall()]
     if matcher == "serial" and serial:
+        batch = _preview_name_batch.get()
+        if batch is not None and batch.cur is cur and batch.tenant_id == tenant_id:
+            found = batch.hardware_candidates(
+                matcher, serial, excluded_observation_ids, source_name, source_instance_id,
+                external_id, source_identity_key, identity_types,
+            )
+            if found is not None:
+                return found
         cur.execute(
             """
             SELECT DISTINCT d.id
@@ -865,8 +935,16 @@ def _candidates(
                 list(excluded_observation_ids),
             ),
         )
-        return [row[0] for row in cur.fetchall()]
+        return sorted((row[0] for row in cur.fetchall()), key=str)
     if matcher == "vm_uuid" and vm_uuid:
+        batch = _preview_name_batch.get()
+        if batch is not None and batch.cur is cur and batch.tenant_id == tenant_id:
+            found = batch.hardware_candidates(
+                matcher, vm_uuid, excluded_observation_ids, source_name, source_instance_id,
+                external_id, source_identity_key, identity_types,
+            )
+            if found is not None:
+                return found
         cur.execute(
             """
             SELECT DISTINCT d.id
@@ -892,7 +970,7 @@ def _candidates(
                 list(excluded_observation_ids),
             ),
         )
-        return [row[0] for row in cur.fetchall()]
+        return sorted((row[0] for row in cur.fetchall()), key=str)
     if matcher in ("hostname", "hostname_mac") and hostname:
         if matcher == "hostname_mac" and not macs:
             return []
@@ -950,6 +1028,410 @@ SELECT eo.device_id, d.lifecycle_status, f.name_short, f.name_key,
 _NAMES_TTL = 120.0
 _names_cache: dict[tuple, tuple[float, list[tuple]]] = {}
 
+# Set only while a read-only preview is evaluating records from one snapshot.
+_preview_name_batch: ContextVar = ContextVar("preview_name_batch", default=None)
+
+
+class _PreviewNameBatch:
+    """Bounded, snapshot-local candidate evidence; overflow uses normal queries."""
+
+    def __init__(self, cur, tenant_id, names, identity_types, devices=(), hardware=(), sources=(), name_pool=None,
+                 evidence_pool=None, observation_ids=()):
+        self.cur = cur
+        self.tenant_id = tenant_id
+        self.names = tuple(name for name in names if name)
+        self.name_pool = name_pool
+        self.evidence_pool = evidence_pool
+        self.identity_types = identity_types
+        self.current = None
+        self.history = None
+        self.current_index = None
+        self.history_index = None
+        self.devices = frozenset(device for device in devices if device is not None)
+        self.observation_ids = frozenset(observation_ids)
+        self.observation_devices = None
+        self.operator_exclusions = None
+        self.conflicts = None
+        self.hardware = tuple(hardware)
+        self.hardware_rows = None
+        self.hardware_index = None
+        self.scope_rows = None
+        self.scope_devices = frozenset()
+        self.sources = tuple(sources)
+        self.source_rows = None
+        self.seen_rows = None
+        self.guards_present = None
+        self.name_devices_loaded = False
+
+    def include_name_devices(self, name_pool):
+        if self.name_devices_loaded or name_pool.current is False:
+            return
+        self.name_devices_loaded = True
+        devices = set(self.devices)
+        for name in self.names:
+            for index in name_pool._current_indexes(name):
+                devices.add(name_pool.current[index][0])
+                if len(devices) > 10000:
+                    return
+        if devices != self.devices:
+            self.devices = frozenset(devices)
+            self.conflicts = None
+            self.operator_exclusions = None
+
+    def source_devices(self, excluded):
+        if self.evidence_pool is not None:
+            return self.evidence_pool.source_devices(excluded)
+        if not set(excluded) <= self.observation_ids:
+            return None
+        if self.observation_devices is None:
+            self.cur.execute("""
+                SELECT observation_id, device_id FROM operations.entity_observation_current
+                 WHERE tenant_id = %s AND observation_id = ANY(%s::uuid[]) AND device_id IS NOT NULL
+            """, (self.tenant_id, list(self.observation_ids)))
+            self.observation_devices = dict(self.cur.fetchall())
+        return {self.observation_devices[observation] for observation in excluded
+                if observation in self.observation_devices}
+
+    def operator_excluded(self, device_id, key):
+        if self.evidence_pool is not None:
+            return self.evidence_pool.operator_excluded(device_id, key)
+        if device_id not in self.devices:
+            return None
+        if self.operator_exclusions is None:
+            self.cur.execute("""
+                SELECT device_id, value FROM operations.v_identity_operator_decisions
+                 WHERE tenant_id = %s AND dimension = 'identity_excluded_records'
+                   AND device_id = ANY(%s::uuid[])
+            """, (self.tenant_id, list(self.devices)))
+            self.operator_exclusions = defaultdict(list)
+            for candidate, value in self.cur.fetchall():
+                self.operator_exclusions[candidate].append(value)
+        for value in self.operator_exclusions.get(device_id, ()):
+            if isinstance(value, (dict, list)) and key in value:
+                return True
+            if isinstance(value, str) and value == key:
+                return True
+        return False
+
+    def ninja_guards_present(self):
+        if self.guards_present is None:
+            self.cur.execute("SELECT to_regprocedure("
+                             "'operations.ninja_record_is_superseded(bigint, uuid, text, text, text, text)') IS NOT NULL")
+            self.guards_present = self.cur.fetchone()[0]
+        return self.guards_present
+
+    def _load_sources(self):
+        if not self.sources:
+            self.source_rows = {}
+            return
+        guards = self.ninja_guards_present()
+        superseded = ("CASE WHEN s.platform = 'Ninja' AND s.instance IS NOT NULL "
+                      "THEN operations.ninja_record_is_superseded(%s, s.instance, s.ns, s.parent_ns, "
+                      "s.parent_id, s.external_id) END" if guards else "NULL::boolean")
+        query = f"""
+            SELECT s.ordinal,
+                   EXISTS (SELECT 1 FROM operations.identity_roaming_records rr
+                            WHERE rr.tenant_id = %s AND rr.source_instance_id = s.instance
+                              AND rr.platform = s.platform AND rr.external_id = s.external_id),
+                   {superseded}
+              FROM unnest(%s::text[], %s::uuid[], %s::text[], %s::text[], %s::text[], %s::text[])
+                   WITH ORDINALITY AS s(platform, instance, ns, parent_ns, parent_id, external_id, ordinal)
+        """
+        params = (self.tenant_id, *((self.tenant_id,) if guards else ()),
+                  *([source[i] for source in self.sources] for i in range(6)))
+        self.cur.execute(query, params)
+        self.source_rows = {}
+        for ordinal, roaming, is_superseded in self.cur.fetchall():
+            self.source_rows[self.sources[ordinal - 1]] = (roaming, is_superseded)
+
+    def source_facts(self, platform, instance, source_key):
+        if self.source_rows is None:
+            self._load_sources()
+        return self.source_rows.get((platform, instance, *source_key))
+
+    def roaming_fact(self, platform, instance, external_id):
+        if self.source_rows is None:
+            self._load_sources()
+        values = {facts[0] for key, facts in self.source_rows.items()
+                  if key[0] == platform and key[1] == instance and key[5] == external_id}
+        return values.pop() if len(values) == 1 else None
+
+    def seen_fact(self, platform, instance, source_key):
+        if self.evidence_pool is not None:
+            return self.evidence_pool.seen_fact(platform, instance, source_key)
+        if self.seen_rows is None:
+            self.cur.execute("""
+                SELECT s.ordinal, count(eo.observation_id), min(eo.last_seen_at)
+                  FROM unnest(%s::text[], %s::uuid[], %s::text[], %s::text[], %s::text[], %s::text[])
+                       WITH ORDINALITY AS s(platform, instance, ns, parent_ns, parent_id, external_id, ordinal)
+                  LEFT JOIN (
+                    SELECT eo.observation_id, eo.source_instance_id, eo.external_namespace,
+                           eo.parent_external_namespace, eo.parent_external_id, eo.external_id, eo.last_seen_at
+                      FROM operations.entity_observation_current eo
+                      LEFT JOIN operations.v_device_source_record_lifecycle_current lc
+                        ON lc.observation_id = eo.observation_id
+                     WHERE eo.tenant_id = %s AND eo.active
+                       AND coalesce(lc.record_lifecycle, '') <> 'archived'
+                  ) eo ON eo.source_instance_id = s.instance
+                      AND (eo.external_namespace, eo.parent_external_namespace, eo.parent_external_id, eo.external_id)
+                          = (s.ns, s.parent_ns, s.parent_id, s.external_id)
+                 GROUP BY s.ordinal
+            """, (*([source[i] for source in self.sources] for i in range(6)), self.tenant_id))
+            self.seen_rows = {}
+            for ordinal, count, seen in self.cur.fetchall():
+                self.seen_rows[self.sources[ordinal - 1]] = (count <= 1, seen)
+        return self.seen_rows.get((platform, instance, *source_key), (False, None))
+
+    def client_scopes(self, candidates):
+        requested = set(candidates)
+        if self.scope_rows is None:
+            devices = set(self.devices)
+            if self.hardware_rows is not None and self.hardware_rows is not False:
+                devices.update(row[0] for row in self.hardware_rows)
+            if len(devices) > 10000:
+                self.scope_rows = False
+            else:
+                self.cur.execute("""
+                    SELECT d.id, owner.state, owner.effective_client_id, d.client_id
+                      FROM operations.devices d
+                      LEFT JOIN operations.computer_client_ownership owner
+                        ON owner.tenant_id = d.tenant_id AND owner.device_id = d.id
+                     WHERE d.tenant_id = %s AND d.deleted_at IS NULL AND d.id = ANY(%s::uuid[])
+                """, (self.tenant_id, list(devices)))
+                self.scope_rows = {row[0]: row[1:] for row in self.cur.fetchall()}
+                self.scope_devices = frozenset(devices)
+        if self.scope_rows is False or not requested <= self.scope_devices:
+            return False, None
+        scopes = {}
+        for device in sorted(requested, key=str):
+            row = self.scope_rows.get(device)
+            if row is None or row[0] not in {'resolved', 'decision_protected'} or row[1] is None or row[1] != row[2]:
+                return True, None
+            scopes[device] = row[1]
+        return True, scopes
+
+    def hardware_candidates(self, matcher, value, excluded, source_name, source_instance_id,
+                            external_id, source_identity_key, identity_types, *, report_device=None):
+        if self.evidence_pool is not None:
+            return self.evidence_pool.hardware_candidates(
+                matcher, value, excluded, source_name, source_instance_id, external_id,
+                source_identity_key, identity_types, report_device=report_device,
+            )
+        if identity_types != self.identity_types or not self.hardware:
+            return None
+        if self.hardware_rows is None:
+            serials = list({s.strip().lower() for s, _ in self.hardware if isinstance(s, str) and s.strip()})
+            uuids = list({v.strip().lower() for _, v in self.hardware if isinstance(v, str) and v.strip()})
+            self.cur.execute("""
+                SELECT eo.device_id, eo.observation_id, eo.platform, eo.source_instance_id,
+                       eo.entity_key, eo.external_namespace, eo.parent_external_namespace,
+                       eo.parent_external_id, eo.external_id,
+                       lower(trim(eo.canonical_data ->> 'serial_number')),
+                       lower(nullif(trim(eo.canonical_data ->> 'vm_uuid'), ''))
+                  FROM operations.entity_observation_current eo
+                  JOIN operations.devices d ON d.tenant_id = eo.tenant_id AND d.id = eo.device_id
+                 WHERE eo.tenant_id = %s AND eo.active AND d.deleted_at IS NULL
+                   AND eo.entity_type = ANY(%s::text[])
+                   AND (lower(trim(eo.canonical_data ->> 'serial_number')) = ANY(%s::text[])
+                        OR lower(nullif(trim(eo.canonical_data ->> 'vm_uuid'), '')) = ANY(%s::text[]))
+                   AND NOT EXISTS (SELECT 1 FROM operations.identity_roaming_records rr
+                                    WHERE rr.tenant_id = eo.tenant_id
+                                      AND rr.source_instance_id = eo.source_instance_id
+                                      AND rr.external_id = eo.external_id)
+                 LIMIT 10001
+            """, (self.tenant_id, identity_types, serials, uuids))
+            rows = self.cur.fetchall()
+            self.hardware_rows = rows if len(rows) <= 10000 else False
+            if self.hardware_rows is not False:
+                devices = self.devices | {row[0] for row in rows}
+                if devices != self.devices:
+                    self.devices = frozenset(devices)
+                    # The newly discovered candidates were not in earlier reads.
+                    self.conflicts = None
+                    self.operator_exclusions = None
+                self.hardware_index = defaultdict(list)
+                for row in rows:
+                    if row[9]:
+                        self.hardware_index[("serial", row[9])].append(row)
+                    if row[10]:
+                        self.hardware_index[("vm_uuid", row[10])].append(row)
+        if self.hardware_rows is False:
+            return None
+        excluded = set(excluded)
+        candidates = set()
+        reports = []
+        for device, observation, platform, instance, entity_key, *rest in self.hardware_index.get((matcher, value), ()):
+            record_key, row_serial, row_uuid = rest[:4], rest[4], rest[5]
+            if (row_serial if matcher == 'serial' else row_uuid) != value:
+                continue
+            if observation not in excluded and _source_record_included(
+                platform, instance, entity_key, record_key, source_name, source_instance_id,
+                external_id, source_identity_key,
+            ):
+                candidates.add(device)
+                if device == report_device:
+                    reports.append((observation, platform, instance))
+        if report_device is not None:
+            return min(reports, key=lambda row: row[0]) if reports else ()
+        return sorted(candidates, key=str)
+
+    def hardware_report(self, device_id, matcher, value, excluded, source_name, source_instance_id,
+                        external_id, source_identity_key, identity_types):
+        row = self.hardware_candidates(matcher, value, excluded, source_name, source_instance_id,
+                                       external_id, source_identity_key, identity_types,
+                                       report_device=device_id)
+        return (False, None) if row is None else (True, row or None)
+
+    def conflict_rows(self, device_id, excluded, source_name, source_instance_id,
+                      external_id, source_identity_key, identity_types):
+        if self.evidence_pool is not None:
+            if self.name_pool is not None and not self.evidence_pool.name_devices_loaded:
+                if self.name_pool.current is None:
+                    self.name_pool._load_current()
+                if self.name_pool.current is not False:
+                    self.evidence_pool.include_name_devices(self.name_pool)
+            return self.evidence_pool.conflict_rows(device_id, excluded, source_name, source_instance_id,
+                                                    external_id, source_identity_key, identity_types)
+        if device_id not in self.devices or identity_types != self.identity_types:
+            return None
+        if self.conflicts is None:
+            self.cur.execute(f"""
+                SELECT eo.device_id, eo.active, lower(trim(eo.canonical_data ->> 'serial_number')),
+                       lower(nullif(trim(eo.canonical_data ->> 'vm_uuid'), '')),
+                       EXISTS (SELECT 1 FROM operations.identity_roaming_records rr
+                                WHERE rr.tenant_id = eo.tenant_id
+                                  AND rr.source_instance_id = eo.source_instance_id
+                                  AND rr.external_id = eo.external_id),
+                       {_HOSTNAME_REPORT_SQL}, eo.observation_id, eo.entity_key,
+                       eo.source_instance_id, eo.external_namespace, eo.parent_external_namespace,
+                       eo.parent_external_id, eo.external_id
+                  FROM operations.entity_observation_current eo
+                  {_HOSTNAME_REPORT_JOINS}
+                 WHERE eo.tenant_id = %s AND eo.device_id = ANY(%s::uuid[])
+                   AND eo.entity_type = ANY(%s::text[])
+                 LIMIT 10001
+            """, (self.tenant_id, list(self.devices), identity_types))
+            rows = self.cur.fetchall()
+            if len(rows) > 10000:
+                self.conflicts = False
+            else:
+                self.conflicts = defaultdict(list)
+                for row in rows:
+                    self.conflicts[row[0]].append(row[1:])
+        if self.conflicts is False:
+            return None
+        rows = self.conflicts.get(device_id, ())
+        excluded = set(excluded)
+        result = []
+        for row in rows:
+            evidence, observation_id, entity_key, instance_id, *record_key = row[:8], *row[8:]
+            platform = evidence[4]
+            if observation_id not in excluded and _source_record_included(
+                platform, instance_id, entity_key, record_key, source_name, source_instance_id,
+                external_id, source_identity_key,
+            ):
+                result.append(evidence)
+        return result
+
+    def _load_current(self):
+        keys = list({_LOOSE_RE.sub("", name) for name in self.names} - {""})
+        short = list({name for name in self.names if len(name) == 15})
+        prefixes = list({name[:15] for name in self.names if len(name) > 15})
+        marker = "eo.external_namespace, eo.parent_external_namespace, eo.parent_external_id, eo.external_id\n  FROM"
+        if _CLIENT_NAMES.count(marker) != 1:
+            self.current = False
+            return
+        sql = _CLIENT_NAMES.replace(
+            marker,
+            "eo.external_namespace, eo.parent_external_namespace, eo.parent_external_id, eo.external_id, eo.observation_id\n  FROM",
+        )
+        self.cur.execute(sql + """
+   AND (f.name_key = ANY(%(keys)s::text[])
+        OR (length(f.name_short) > 15 AND left(f.name_short, 15) = ANY(%(short)s::text[]))
+        OR (length(f.name_short) = 15 AND f.name_short = ANY(%(prefixes)s::text[])))
+   LIMIT 100001
+        """, {"tenant": self.tenant_id, "client": None, "all_clients": True,
+              "excluded_observation_ids": [], "keys": keys, "short": short, "prefixes": prefixes})
+        rows = self.cur.fetchall()
+        self.current = rows if len(rows) <= 100000 else False
+        if self.current is not False:
+            indexes = defaultdict(set)
+            for index, row in enumerate(rows):
+                short, key = row[2], row[3]
+                if key:
+                    indexes[("key", key)].add(index)
+                if len(short) > 15:
+                    indexes[("long", short[:15])].add(index)
+                elif len(short) == 15:
+                    indexes[("short", short)].add(index)
+            self.current_index = indexes
+
+    def current_rows(self, hostname, excluded):
+        if self.name_pool is not None:
+            rows = self.name_pool.current_rows(hostname, excluded)
+            if rows is not None and self.evidence_pool is not None:
+                self.evidence_pool.include_name_devices(self.name_pool)
+            return rows
+        if self.current is None:
+            self._load_current()
+        if self.current is False:
+            return None
+        excluded = set(excluded)
+        indexes = self._current_indexes(hostname)
+        key = _LOOSE_RE.sub("", hostname)
+        return [self.current[index][:-1] for index in sorted(indexes)
+                if self.current[index][-1] not in excluded
+                and _names_match(hostname, key, self.current[index][2], self.current[index][3] or "")]
+
+    def _current_indexes(self, hostname):
+        indexes = set(self.current_index.get(("key", _LOOSE_RE.sub("", hostname)), ()))
+        if len(hostname) == 15:
+            indexes.update(self.current_index.get(("long", hostname), ()))
+        elif len(hostname) > 15:
+            indexes.update(self.current_index.get(("short", hostname[:15]), ()))
+        return indexes
+
+    def history_rows(self, key, excluded):
+        if self.name_pool is not None:
+            return self.name_pool.history_rows(key, excluded)
+        if self.history is None:
+            keys = list({_LOOSE_RE.sub("", name) for name in self.names} - {""})
+            outer = "eo.parent_external_id, eo.external_id\n  FROM ("
+            inner = ("eo.external_namespace, eo.parent_external_namespace, eo.parent_external_id, "
+                     "eo.external_id,\n           h.platform")
+            if _HISTORY_NAMES.count(outer) != 1 or _HISTORY_NAMES.count(inner) != 1:
+                self.history = False
+                return None
+            sql = _HISTORY_NAMES.replace(
+                outer,
+                "eo.parent_external_id, eo.external_id, eo.observation_id\n  FROM (",
+            ).replace(
+                inner,
+                "eo.external_namespace, eo.parent_external_namespace, eo.parent_external_id, eo.external_id, eo.observation_id,\n           h.platform",
+            )
+            self.cur.execute(sql + " AND f.name_key = ANY(%(keys)s::text[]) LIMIT 100001", {
+                "tenant": self.tenant_id, "client": None, "all_clients": True,
+                "types": self.identity_types, "excluded_observation_ids": [], "keys": keys,
+            })
+            rows = self.cur.fetchall()
+            self.history = rows if len(rows) <= 100000 else False
+            if self.history is not False:
+                self.history_index = defaultdict(list)
+                for row in rows:
+                    self.history_index[row[5]].append(row)
+        if self.history is False:
+            return None
+        excluded = set(excluded)
+        return [row[:-1] for row in self.history_index.get(key, ()) if row[-1] not in excluded]
+
+
+def _preview_match_with_name_batch(batch, **kwargs):
+    token = _preview_name_batch.set(batch)
+    try:
+        return preview_match(batch.cur, **kwargs)
+    finally:
+        _preview_name_batch.reset(token)
+
 
 def invalidate_client_names(client_id=None) -> None:
     """Forget cached record names for a client (all clients when ``None``)."""
@@ -967,6 +1449,11 @@ def client_record_names(
     """(device_id, lifecycle, name_short, name_key, is_current, platform, entity_key,
     entity_type, source_instance_id, and the four-part source key) for each named record."""
     if match_name is not None:
+        batch = _preview_name_batch.get()
+        if batch is not None and batch.cur is cur and batch.tenant_id == tenant_id:
+            rows = batch.current_rows(match_name, excluded_observation_ids)
+            if rows is not None:
+                return rows
         # Ownership can change in another process while a client cache is
         # warm. Query only names that can match this record so a newly owned
         # or unresolved Computer cannot be omitted from the decision.
@@ -1081,6 +1568,11 @@ def _history_names(
     *, match_key: str | None = None,
 ) -> list[tuple]:
     if match_key is not None:
+        batch = _preview_name_batch.get()
+        if batch is not None and batch.cur is cur and batch.tenant_id == tenant_id:
+            rows = batch.history_rows(match_key, excluded_observation_ids)
+            if rows is not None:
+                return rows
         cur.execute(
             _HISTORY_NAMES + " AND f.name_key = %(match_key)s",
             {"tenant": tenant_id, "client": client_id, "all_clients": True, "types": identity_types,
@@ -1323,29 +1815,42 @@ def _hard_conflict_reason(
     if identity_types is None:
         identity_types = _identity_types(cur)
     # An operator split this record off the candidate (migration 0309).
-    cur.execute(
-        """
-        SELECT 1 FROM operations.device_operator_decisions
-         WHERE tenant_id = %s AND device_id = %s AND dimension = 'identity_excluded_records'
-           AND value ? %s
-        """,
-        (tenant_id, device_id, f"{source_name}|{external_id}"),
-    )
-    if cur.fetchone() is not None:
+    batch = _preview_name_batch.get()
+    cached = (batch.operator_excluded(device_id, f"{source_name}|{external_id}")
+              if batch is not None and batch.cur is cur and batch.tenant_id == tenant_id else None)
+    if cached is None:
+        cur.execute(
+            """
+            SELECT 1 FROM operations.v_identity_operator_decisions
+             WHERE tenant_id = %s AND device_id = %s AND dimension = 'identity_excluded_records'
+               AND value ? %s
+            """,
+            (tenant_id, device_id, f"{source_name}|{external_id}"),
+        )
+        cached = cur.fetchone() is not None
+    if cached:
         return "operator_exclusion"
     if excluded_observation_ids:
-        cur.execute(
-            "SELECT DISTINCT device_id FROM operations.entity_observation_current "
-            "WHERE tenant_id = %s AND observation_id = ANY(%s::uuid[]) AND device_id IS NOT NULL",
-            (tenant_id, list(excluded_observation_ids)),
-        )
-        source_devices = {row[0] for row in cur.fetchall()} - {device_id}
+        source_devices = (batch.source_devices(excluded_observation_ids)
+                          if batch is not None and batch.cur is cur and batch.tenant_id == tenant_id else None)
+        if source_devices is None:
+            cur.execute(
+                "SELECT DISTINCT device_id FROM operations.entity_observation_current "
+                "WHERE tenant_id = %s AND observation_id = ANY(%s::uuid[]) AND device_id IS NOT NULL",
+                (tenant_id, list(excluded_observation_ids)),
+            )
+            source_devices = {row[0] for row in cur.fetchall()}
+        source_devices -= {device_id}
         if source_devices:
             separated = operator_separated_pairs(cur, tenant_id, [device_id, *source_devices])
             if any((device_id, source_device) in separated for source_device in source_devices):
                 return "operator_exclusion"
-    cur.execute(
-        f"""
+    rows = (batch.conflict_rows(device_id, excluded_observation_ids, source_name, source_instance_id,
+                                external_id, source_identity_key, identity_types)
+            if batch is not None and batch.cur is cur and batch.tenant_id == tenant_id else None)
+    if rows is None:
+        cur.execute(
+            f"""
         SELECT eo.active, lower(trim(eo.canonical_data ->> 'serial_number')),
                lower(nullif(trim(eo.canonical_data ->> 'vm_uuid'), '')),
                EXISTS (SELECT 1 FROM operations.identity_roaming_records rr
@@ -1360,15 +1865,15 @@ def _hard_conflict_reason(
            {_EXCLUDE_SOURCE_RECORD_SQL}
            AND NOT (eo.observation_id = ANY(%s::uuid[]))
         """,
-        (
+            (
             tenant_id,
             device_id,
             identity_types,
             *_source_record_parameters(source_name, source_instance_id, external_id, source_identity_key),
             list(excluded_observation_ids),
-        ),
-    )
-    rows = cur.fetchall()
+            ),
+        )
+        rows = cur.fetchall()
     live_rows = [row for row in rows if row[0]]
     # Withdrawn and roaming records cannot establish a current contradiction.
     judged = [row for row in live_rows if not row[3]]

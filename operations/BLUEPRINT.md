@@ -53,11 +53,10 @@ Plan lifecycle belongs to the registry; other page baselines stay open.
 
 ## PLAN-015 — Identity reconciliation
 
-Matching, reversible repair, and source-owned software read models are in the
-commit scope. [Files, rehearsal results, and open checks](docs/plans/PLAN-015-identity-reconciliation.md).
-**Checkpoint:** Production is healthy on `95b692f1` with migrations through
-0436. Milestone 3 acceptance passed in rehearsal with the local Ninja fix.
-**Next:** Verify the 0.144.46 rollout. Daily Jobs scheduling remains Milestone 4.
+Revision v4 adds daily reassessment and automatic recovery. The restricted-role
+rehearsal covered committed recovery and a fleet apply; a competing writer
+waited about six seconds on a scoped move. [Details](docs/plans/PLAN-015-identity-reconciliation.md).
+**Next:** Verify the release, migrations 0437–0438, service health and schedule.
 
 ## PLAN-016 — Admin SQL explorer
 

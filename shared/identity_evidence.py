@@ -161,13 +161,13 @@ def operator_separated_pairs(
     cur.execute(
         """
         SELECT dec.device_id, k.value::uuid
-          FROM operations.device_operator_decisions dec,
+          FROM operations.v_identity_operator_decisions dec,
                jsonb_array_elements_text(dec.value) k
          WHERE dec.tenant_id = %s AND dec.dimension = 'identity_separate'
            AND (%s::uuid[] IS NULL OR dec.device_id = ANY(%s::uuid[]))
         UNION
         SELECT dec.device_id, eo.device_id
-          FROM operations.device_operator_decisions dec,
+          FROM operations.v_identity_operator_decisions dec,
                jsonb_array_elements_text(dec.value) k
           JOIN {observation_relation} eo
             ON eo.tenant_id = %s AND eo.platform = split_part(k.value, '|', 1)

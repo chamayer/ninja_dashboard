@@ -666,9 +666,9 @@ do not open competing blueprints for the same work.
 - Blueprint: operations/BLUEPRINT.md
 - Source: operations/docs/plans/PLAN-015-identity-reconciliation.md
 - Section: PLAN-015 — Computer identity reconciliation
-- Related plans: PLAN-004 and PLAN-036 supply source-record and finding contracts. PLAN-045 owns client projection. Coordinate daily scheduling and affected readers with PLAN-056 before rollout.
-- Resume gate: Milestone 3 acceptance is complete in rehearsal. Verify the approved 0.144.46 rollout before resuming Milestone 4 daily Jobs scheduling.
-- Last checked: 2026-11-23 (production rollout and 0426–0436 confirmed. Scoped rehearsal verified automatic reversal, installation ownership, Ninja supersession, estimated Computer consolidation, and two complete listing replays. The fixture rolled back.)
+- Related plans: PLAN-004 and PLAN-036 supply source-record and finding contracts. PLAN-045 owns client projection. Coordinate daily scheduling and affected readers with PLAN-056, and recovery with PLAN-037.
+- Resume gate: Verify the 0.144.47 rollout, migrations 0437–0438 and the daily schedule. A competing writer waited about six seconds for a scoped move in rehearsal; production load remains unmeasured.
+- Last checked: 2026-12-02 (committed recovery, scoped parity and a full-fleet rehearsal passed; see the plan for limits.)
 
 ## PLAN-016 — Admin read-only SQL explorer
 

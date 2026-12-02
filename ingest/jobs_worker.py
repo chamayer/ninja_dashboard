@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ingest import db, operator_job_queue
@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 _READY_PATH = Path("/tmp/ninja-jobs-worker-ready")
 _POLL_SECONDS = 1.0
 _HEARTBEAT_SECONDS = 15.0
+_FENCED_IDENTITY_GRACE_SECONDS = 5.0
 # How long a stop request lets running children finish before they are fenced as
 # interrupted. docker-compose.yml's stop_grace_period must exceed this.
 _SHUTDOWN_GRACE_SECONDS = 100.0
@@ -43,6 +44,8 @@ class _Child:
     process: subprocess.Popen[str]
     progress: operator_job_queue.V1JobProgress
     ownership_lost: bool = False
+    ownership_lost_at: float | None = None
+    started_at: float = field(default_factory=time.monotonic)
 
 
 def _request_stop(_signum: int, _frame: object) -> None:
@@ -114,6 +117,41 @@ def _finish_child(child: _Child) -> None:
         operator_job_queue._finish_v1(child.run_id, child.claim_token, "failed", error=str(result.get("error", "Jobs child failed."))[:2000])
 
 
+def _mark_ownership_lost(child: _Child) -> None:
+    """Stop a reviewed, fenced identity child after a bounded grace period."""
+    child.ownership_lost = True
+    if child.ownership_lost_at is None:
+        child.ownership_lost_at = time.monotonic()
+    if (child.job_key == "identity-reassessment"
+            and operator_job_queue.definition(child.job_key).kill_safe
+            and time.monotonic() - child.ownership_lost_at >= _FENCED_IDENTITY_GRACE_SECONDS):
+        try:
+            if child.process.poll() is None:
+                child.process.kill()
+        except ProcessLookupError:
+            pass
+        except OSError:
+            log.exception("Could not stop fenced identity child: run=%s", child.run_id)
+
+
+def _stop_expired_identity(child: _Child, now: float) -> bool:
+    """Stop a reviewed identity child that exceeded its execution deadline."""
+    if child.job_key != "identity-reassessment":
+        return False
+    job = operator_job_queue.definition(child.job_key)
+    if not job.kill_safe or now - child.started_at < job.timeout_minutes * 60 + _FENCED_IDENTITY_GRACE_SECONDS:
+        return False
+    try:
+        if child.process.poll() is None:
+            child.process.kill()
+            return True
+    except ProcessLookupError:
+        pass
+    except OSError:
+        log.exception("Could not stop expired identity child: run=%s", child.run_id)
+    return False
+
+
 def _drain_children(children: dict[uuid.UUID, _Child], grace_seconds: float) -> None:
     """Let running children finish for a bounded time after a stop request.
 
@@ -132,7 +170,7 @@ def _drain_children(children: dict[uuid.UUID, _Child], grace_seconds: float) -> 
             try:
                 child.progress.heartbeat()
             except operator_job_queue.JobProgressRejected:
-                child.ownership_lost = True
+                _mark_ownership_lost(child)
                 continue
             except Exception:
                 log.exception("Jobs child heartbeat failed while draining: run=%s", child.run_id)
@@ -150,9 +188,8 @@ def _drain_children(children: dict[uuid.UUID, _Child], grace_seconds: float) -> 
 def _shutdown_children(children: dict[uuid.UUID, _Child]) -> None:
     """Reconcile exited children and fence all still-running work before exit.
 
-    No handler is certified kill-safe. The supervisor therefore does not send
-    a termination signal itself; container shutdown owns process teardown after
-    the durable run and resource claims have been marked uncertain.
+    Apart from already-fenced identity children, container shutdown owns process
+    teardown after the durable run and resource claims have been marked uncertain.
     """
     for child in children.values():
         try:
@@ -239,11 +276,15 @@ def run() -> int:
                         child.process.wait()
                         log.warning("Jobs contained child exited: run=%s", child.run_id)
                         del children[run_id]
+                    elif child.job_key == "identity-reassessment":
+                        _mark_ownership_lost(child)
+                    continue
+                if _stop_expired_identity(child, time.monotonic()):
                     continue
                 try:
                     child.progress.heartbeat()
                 except operator_job_queue.JobProgressRejected:
-                    child.ownership_lost = True
+                    _mark_ownership_lost(child)
                     log.warning(
                         "Jobs child lost durable ownership; isolating contained run: run=%s",
                         child.run_id,
