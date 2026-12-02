@@ -225,6 +225,8 @@ def _add(total: _sw.ApplyResult, part: _sw.ApplyResult) -> None:
         "devices",
         "new",
         "changed",
+        "source_changed",
+        "source_retired",
         "unchanged",
         "removed",
         "relinked",

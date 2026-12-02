@@ -2,6 +2,12 @@
 
 All notable changes in this project follow [Semantic Versioning](https://semver.org/).
 
+## [0.144.48] — 2026-12-02 — Clear confirmed empty Ninja software inventory
+
+- Confirm an empty software list for a specific Ninja device before retiring
+  its source inventory. Reversing a Computer merge no longer brings back the
+  cleared software. This change adds no migrations.
+
 ## [0.144.47] — 2026-12-02 — Reassess Computer identity daily
 
 - Reassess active source-record associations daily, with audited changes and

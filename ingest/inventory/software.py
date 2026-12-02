@@ -500,7 +500,8 @@ SOURCE_REMOVED_REASON = "removed from the source record's complete software list
 
 
 def _retire_absent_source_rows(
-    cur: Any, rows: list[tuple], complete: bool, cfg: Mapping[str, Any], at: datetime
+    cur: Any, rows: list[tuple], complete: bool, cfg: Mapping[str, Any], at: datetime,
+    confirmed_empty_sources: frozenset[uuid.UUID] | set[uuid.UUID] = frozenset(),
 ) -> tuple[int, int, list[uuid.UUID]]:
     """Mark titles a source record no longer lists as stale (shrink-protected).
 
@@ -508,11 +509,13 @@ def _retire_absent_source_rows(
     and a record whose list shrank sharply keeps its rows (``hold_reason``) until
     a normal-sized list arrives. Returns counts and IDs with a usable listing.
     """
-    if not complete or not rows:
+    if not complete:
         return 0, 0, []
-    listed: dict[uuid.UUID, set[str]] = {}
+    listed: dict[uuid.UUID, set[str]] = {record_id: set() for record_id in confirmed_empty_sources}
     for row in rows:
         listed.setdefault(row[0], set()).add(row[1])
+    if not listed:
+        return 0, 0, []
     cur.execute(
         """
         SELECT source_record_id, count(*)
@@ -526,7 +529,9 @@ def _retire_absent_source_rows(
     allowed = []
     held = 0
     for record_id, titles in listed.items():
-        if hold_reason({"listed_count": before.get(record_id, 0)}, len(titles), cfg):
+        if (titles or record_id not in confirmed_empty_sources) and hold_reason(
+            {"listed_count": before.get(record_id, 0)}, len(titles), cfg
+        ):
             held += 1
         else:
             allowed.append(record_id)
@@ -873,6 +878,7 @@ def apply(
     listed_by: str,
     source_record_map: Mapping[str, uuid.UUID] | None = None,
     observed_at: datetime | None = None,
+    confirmed_empty_sources: frozenset[uuid.UUID] | set[uuid.UUID] = frozenset(),
 ) -> ApplyResult:
     """Stream Ninja pages into a temp table and apply them in one transaction."""
     at = observed_at or datetime.now(UTC)
@@ -922,19 +928,20 @@ def apply(
         # Fetching and temporary-table loading above take no shared row locks.
         # Coordinate before source-record enqueueing and ownership fencing.
         guard_findings_writes(cur, TENANT_ID)
-        usable_listings = []
         if source_rows:
             result.source_changed = _apply_source_record_rows(cur, source_rows, at)
+        usable_listings = []
+        if source_rows or confirmed_empty_sources:
             result.source_retired, result.source_held, usable_listings = _retire_absent_source_rows(
-                cur, source_rows, stream.complete, cfg, at
+                cur, source_rows, stream.complete, cfg, at, confirmed_empty_sources
             )
         # Source inventory can advance during repair and remains authoritative
         # for repaired Computers after the pending projection has published.
         # Ingest can start before the additive Operations migration applies.
         cur.execute("SELECT to_regclass('operations.computer_repair_inventory_pending') IS NOT NULL")
         if cur.fetchone()[0]:
-            source_ids = sorted({row[0] for row in source_rows})
-            if source_rows:
+            source_ids = sorted({row[0] for row in source_rows} | confirmed_empty_sources)
+            if source_ids:
                 cur.execute(
                     """
                     INSERT INTO operations.source_record_software_listing_state AS state
@@ -1196,11 +1203,26 @@ def device_refresh(
 ) -> ApplyResult:
     """Fetch and apply the lists of the given Ninja devices in one request."""
     source_record_map = load_source_record_map()
+    missing = {str(node_id) for node_id in ninja_device_ids} & source_record_map.keys()
+    confirmed_empty_sources: set[uuid.UUID] = set()
+
+    def device_pages() -> Iterator[tuple[list, bool]]:
+        for rows, complete in pages(client, {"df": device_filter(ninja_device_ids)}):
+            missing.difference_update(str(row.get("deviceId")) for row in rows)
+            if complete:
+                for node_id in sorted(missing):
+                    # The fleet-shaped endpoint can omit a device entirely.
+                    # Only the device-specific endpoint can confirm an empty list.
+                    if client.get(f"/device/{node_id}/software") == []:
+                        confirmed_empty_sources.add(source_record_map[node_id])
+            yield rows, complete
+
     result = apply(
-        pages(client, {"df": device_filter(ninja_device_ids)}),
+        device_pages(),
         device_map,
         listed_by="device",
         source_record_map=source_record_map,
+        confirmed_empty_sources=confirmed_empty_sources,
     )
     if not result.complete:
         raise RuntimeError(
