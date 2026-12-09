@@ -659,16 +659,16 @@ do not open competing blueprints for the same work.
 ## PLAN-015 — Computer identity reconciliation
 
 - Scope: Retain the one-time read-only preview and separately approved repairs. Consolidate machine evidence for incoming matches, reconciliation, split and merge reviews, and identity findings. Propose daily reassessment while preserving source-record relationships and keeping client ownership separate.
-- Status: active
+- Status: completed
 - Defined: 2026-10-21
 - Started: 2026-10-21
-- Completed: —
+- Completed: 2026-12-08
 - Blueprint: operations/BLUEPRINT.md
 - Source: operations/docs/plans/PLAN-015-identity-reconciliation.md
 - Section: PLAN-015 — Computer identity reconciliation
-- Related plans: PLAN-004 and PLAN-036 supply source-record and finding contracts. PLAN-045 owns client projection. Coordinate daily scheduling and affected readers with PLAN-056, and recovery with PLAN-037.
-- Resume gate: Daily identity reassessment is deployed with automatic recovery. The Milestone 2 empty-listing fix is deployed in 0.144.48 (7306d331). Review remaining PLAN-015 scope before further work.
-- Last checked: 2026-12-02 (production reassessment completed in 595 seconds with 29 moves and 39 retained decisions. The isolated merge and reversal preserved finding history and kept the cleared title absent.)
+- Related plans: PLAN-004 and PLAN-036 supply source-record and finding contracts. PLAN-045 owns client projection. Coordinate daily scheduling and affected readers with PLAN-056, and shared Jobs recovery with PLAN-037, before rollout.
+- Resume gate: Complete. Daily reassessment and automatic recovery are deployed. The confirmed empty inventory fix shipped in 0.144.48 (7306d331).
+- Last checked: 2026-12-08 (Coverage and relationships rebuilt after cross-client repair and reversal. Focused identity cases agreed across matching, reconciliation and review. See the plan for evidence and limits.)
 
 ## PLAN-016 — Admin read-only SQL explorer
 

@@ -7,10 +7,8 @@ groupings, and identity reviews. Re-evaluate active source evidence daily so
 the system can correct earlier automatic decisions. Keep client ownership and
 access under the existing ownership projector.
 
-Active. The one-time read-only preview is complete locally and serves as the
-baseline for the proposed shared assessment. Partial shared matching and preview
-changes exist locally; the expanded contract, validation, and rollout remain
-unfinished.
+Completed 2026-12-08. The closeout below records the deployed behavior,
+acceptance evidence, and limits. Earlier progress notes are historical.
 
 Current user priority: finish the matcher and identity resolution first. Record
 side issues here for later instead of expanding the current implementation scope;
@@ -1476,3 +1474,30 @@ Release 0.144.48 (7306d331) was pushed to origin and the mirror. The automatic
 rollout installed it in the Jobs worker and ingest. Operations and Jobs worker
 reported healthy. There are no new migrations. The merge and reversal evidence
 is from the isolated rollback-only rehearsal with a simulated Ninja response.
+
+## Closeout — 2026-12-08
+
+The daily reassessment and automatic recovery are deployed. A scheduled
+production run completed in 378 seconds with three moves and 36 retained
+decisions. Automatic recovery of a committed move was verified in rehearsal.
+Release 0.144.48 (7306d331) shipped the confirmed empty inventory fix.
+
+The final rollback-only cross-client repair rehearsal used the same
+relationship resolver and projector for the baseline and for the rebuilt
+state. Refreshing the baseline removed one stale edge. After merge, no
+active edge remained on the absorbed Computer. After reversal, there were no
+missing or added relationships compared with the refreshed baseline, keyed by
+relationship type and endpoints. Coverage published the surviving Computer
+under its new owner and both Computers under their original owners after
+reversal. The repaired inventory, archived finding scope, and Hudu pointer
+checks also passed. The synthetic Ninja response and Hudu cards exercised the
+local writers and lookup without contacting those external services.
+
+A shared fixture compared the actual matching conflict check, reconciliation
+merge recheck, and Operations merge review. A shared serial with compatible
+evidence passed all three. Conflicting VM UUIDs and an operator separation
+each blocked all three. The findings evaluator proposed a split for the UUID
+conflict and none for the compatible pair. These focused checks supplied
+database-shaped inputs and supplement the existing PostgreSQL evidence in
+this plan. Effective ownership still determines access and whether a
+cross-client action requires review. No production repair was triggered.

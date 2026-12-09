@@ -51,12 +51,6 @@ reconciled work; no serving-file hotpatch.
 [Source Records](../docs/records/PLAN-056-source-records-contract-check.md).
 Plan lifecycle belongs to the registry; other page baselines stay open.
 
-## PLAN-015 — Identity reconciliation
-
-Daily reassessment and automatic recovery are deployed. The empty-listing fix
-is deployed as 0.144.48 (7306d331). [Evidence and limits](docs/plans/PLAN-015-identity-reconciliation.md).
-**Next:** Review remaining PLAN-015 scope before further changes.
-
 ## PLAN-016 — Admin SQL explorer
 
 Independent scope; registry remains active with an approval gate. The retained
