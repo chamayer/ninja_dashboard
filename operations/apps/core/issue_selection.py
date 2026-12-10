@@ -94,6 +94,32 @@ class Scope:
         return replace(self, **changes)
 
 
+@dataclass(frozen=True)
+class ClientAttribution:
+    """Source-record subjects attributed to one client in the request snapshot."""
+
+    slug: str
+    client_id: str | None
+    subjects: tuple[uuid.UUID, ...]
+
+
+_SOURCE_CLIENTS_SQL = """
+    SELECT subject.id AS subject_id, clients.client_id
+      FROM operations.source_record_subjects subject
+      JOIN operations.computer_client_independent_evidence_batch(
+        %(tenant)s, ARRAY(
+            SELECT DISTINCT s.observation_id
+              FROM operations.findings src
+              JOIN operations.source_record_subjects s
+                ON s.tenant_id = src.tenant_id AND s.id = src.subject_id
+             WHERE src.tenant_id = %(tenant)s AND src.subject_type = 'source_record'
+               AND src.status = ANY(%(active)s)
+        )
+      ) clients ON clients.observation_id = subject.observation_id
+     WHERE subject.tenant_id = %(tenant)s
+"""
+
+
 def _uuid_or_none(value: str) -> str | None:
     try:
         return str(uuid.UUID(str(value)))
@@ -115,6 +141,7 @@ def _client_id(slug: str) -> str | None:
 def _items_sql(
     scope: Scope, *, covered_only: bool = False, home_compact: bool = False,
     count_only: bool = False, batch_source_clients: bool = False,
+    attribution: ClientAttribution | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """The filtered item relation, before ranking. Columns are documented in ``_ITEM_COLUMNS``."""
     params: dict[str, Any] = {"tenant": TENANT_ID}
@@ -170,8 +197,17 @@ def _items_sql(
         "FROM operations.source_record_subjects subject "
         "WHERE subject.tenant_id = f.tenant_id AND subject.id = f.subject_id) "
     )
+    if attribution is not None:
+        if scope.client != attribution.slug or scope.status == "resolved":
+            raise ValueError("Issues source attribution is only valid for its active client scope")
+        params["attributed_client_id"] = attribution.client_id
+        params["attributed_subjects"] = list(attribution.subjects)
+        source_client_expression = (
+            "CASE WHEN f.subject_id = ANY(%(attributed_subjects)s::uuid[]) "
+            "THEN %(attributed_client_id)s::uuid END "
+        )
     client_expression = (
-        "f.client_id" if home_compact and not batch_source_clients else (
+        "f.client_id" if home_compact and not batch_source_clients and attribution is None else (
         "CASE WHEN f.subject_type = 'device' AND NOT EXISTS ("
         "SELECT 1 FROM operations.computer_client_ownership owner "
         "WHERE owner.tenant_id = f.tenant_id AND owner.device_id = f.subject_id "
@@ -251,6 +287,7 @@ _SUBJECT_LABEL_SQL = """
 def _filtered_sql(
     scope: Scope, *, labels: bool = False, summary: bool = False, home_compact: bool = False,
     count_only: bool = False, batch_source_clients: bool = False,
+    attribution: ClientAttribution | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Items after every scope filter, ranked into corrective actions.
 
@@ -266,6 +303,7 @@ def _filtered_sql(
         home_compact=home_compact,
         count_only=count_only,
         batch_source_clients=batch_source_clients,
+        attribution=attribution,
     )
     where = ["true"]
     if scope.invalid:
@@ -290,7 +328,7 @@ def _filtered_sql(
             " AND owner.state IN ('resolved', 'decision_protected'))))"
         )
     elif scope.client:
-        client_id = _client_id(scope.client)
+        client_id = attribution.client_id if attribution is not None else _client_id(scope.client)
         if client_id is None:
             where.append("false")
         else:
@@ -405,23 +443,10 @@ def _filtered_sql(
         "SELECT finding_id, attention FROM operations.finding_state "
         "WHERE attention = 'covered'), " if count_only else ""
     )
-    source_clients_cte = """
-        source_clients AS MATERIALIZED (
-            SELECT subject.id AS subject_id, clients.client_id
-              FROM operations.source_record_subjects subject
-              JOIN operations.computer_client_independent_evidence_batch(
-                %(tenant)s, ARRAY(
-                    SELECT DISTINCT s.observation_id
-                      FROM operations.findings src
-                      JOIN operations.source_record_subjects s
-                        ON s.tenant_id = src.tenant_id AND s.id = src.subject_id
-                     WHERE src.tenant_id = %(tenant)s AND src.subject_type = 'source_record'
-                       AND src.status = ANY(%(active)s)
-                )
-              ) clients ON clients.observation_id = subject.observation_id
-             WHERE subject.tenant_id = %(tenant)s
-        ),
-    """ if batch_source_clients else ""
+    source_clients_cte = (
+        f"source_clients AS MATERIALIZED ({_SOURCE_CLIENTS_SQL}), "
+        if batch_source_clients else ""
+    )
     filtered_cte = (
         "filtered AS NOT MATERIALIZED" if count_only else
         "filtered AS MATERIALIZED" if home_compact else "filtered AS"
@@ -482,7 +507,33 @@ def _filtered_sql(
     return sql + f", selected AS (SELECT * FROM ranked WHERE {independent})", params
 
 
-def counts(scope: Scope) -> dict[tuple[str, str, str], int]:
+def _batch_source_clients_for(scope: Scope) -> bool:
+    return bool(
+        scope.client and scope.client != CLIENT_UNASSIGNED
+        and scope.narrowed(status="open") == Scope(client=scope.client)
+        and scope.status != "resolved"
+    )
+
+
+def prepare_client_attribution(scope: Scope) -> ClientAttribution | None:
+    """Resolve the selected client's active source subjects once within the HTML read."""
+    if not _batch_source_clients_for(scope):
+        return None
+    client_id = _client_id(scope.client)
+    if client_id is None:
+        return ClientAttribution(scope.client, None, ())
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"SELECT subject_id FROM ({_SOURCE_CLIENTS_SQL}) attributed"
+            " WHERE client_id = %(client_id)s::uuid",
+            {"tenant": TENANT_ID, "active": list(_ACTIVE), "client_id": client_id},
+        )
+        return ClientAttribution(scope.client, client_id, tuple(row[0] for row in cursor.fetchall()))
+
+
+def counts(
+    scope: Scope, *, attribution: ClientAttribution | None = None
+) -> dict[tuple[str, str, str], int]:
     """Independent items by (type name, severity, status) for open and paused.
 
     ``scope.status`` is ignored unless it is Resolved; Open and Paused are
@@ -490,30 +541,41 @@ def counts(scope: Scope) -> dict[tuple[str, str, str], int]:
     """
     results: dict[tuple[str, str, str], int] = {}
     statuses = ("resolved",) if scope.status == "resolved" else ("open", "paused")
-    batch_source_clients = bool(
-        scope.client and scope.client != CLIENT_UNASSIGNED
-        and scope.narrowed(status="open") == Scope(client=scope.client)
-        and scope.status != "resolved"
-    )
+    batch_source_clients = attribution is None and _batch_source_clients_for(scope)
+    compact = batch_source_clients or attribution is not None
     with transaction.atomic(), connection.cursor() as cursor:
-        if batch_source_clients:
+        if compact:
             cursor.execute("SHOW jit")
             previous_jit = cursor.fetchone()[0]
             cursor.execute("SET LOCAL jit = off")
-        for status in statuses:
+        if attribution is not None:
             sql, params = _filtered_sql(
-                scope.narrowed(status=status),
+                scope.narrowed(status="open_paused"),
                 summary=True,
-                home_compact=batch_source_clients,
-                batch_source_clients=batch_source_clients,
+                home_compact=True,
+                attribution=attribution,
             )
             cursor.execute(
-                sql + " SELECT type_name, severity, count(*) FROM selected GROUP BY 1, 2",
+                sql + " SELECT type_name, severity, status, count(*) FROM selected GROUP BY 1, 2, 3",
                 params,
             )
-            for type_name, severity, count in cursor.fetchall():
+            for type_name, severity, status, count in cursor.fetchall():
                 results[(type_name, severity, status)] = count
-        if batch_source_clients:
+        else:
+            for status in statuses:
+                sql, params = _filtered_sql(
+                    scope.narrowed(status=status),
+                    summary=True,
+                    home_compact=batch_source_clients,
+                    batch_source_clients=batch_source_clients,
+                )
+                cursor.execute(
+                    sql + " SELECT type_name, severity, count(*) FROM selected GROUP BY 1, 2",
+                    params,
+                )
+                for type_name, severity, count in cursor.fetchall():
+                    results[(type_name, severity, status)] = count
+        if compact:
             cursor.execute("SELECT set_config('jit', %s, true)", [previous_jit])
     return results
 
@@ -527,12 +589,13 @@ def fleet_totals() -> tuple[int, int]:
     return totals.get("open", 0), totals.get("paused", 0)
 
 
-def count(scope: Scope) -> int:
+def count(scope: Scope, *, attribution: ClientAttribution | None = None) -> int:
     # The global navigation total needs no per-row client attribution or
     # ranking of already-independent actions. Reuse Home's governed selector.
     global_count = scope == Scope(status="open")
     sql, params = _filtered_sql(
-        scope, summary=True, home_compact=global_count, count_only=global_count
+        scope, summary=True, home_compact=global_count, count_only=global_count,
+        attribution=attribution,
     )
     with connection.cursor() as cursor:
         cursor.execute(sql + " SELECT count(*) FROM selected", params)
@@ -581,9 +644,19 @@ def _order_sql(scope: Scope, sort: str, direction: str) -> str:
 
 
 def _select(
-    scope: Scope, *, sort: str, direction: str, limit: int, offset: int = 0
+    scope: Scope,
+    *,
+    sort: str,
+    direction: str,
+    limit: int,
+    offset: int = 0,
+    batch_source_clients: bool = False,
+    attribution: ClientAttribution | None = None,
 ) -> list[dict[str, Any]]:
-    sql, params = _filtered_sql(scope, labels=sort in ("subject", "client"))
+    sql, params = _filtered_sql(
+        scope, labels=sort in ("subject", "client"), batch_source_clients=batch_source_clients,
+        attribution=attribution,
+    )
     with connection.cursor() as cursor:
         cursor.execute(
             sql + " SELECT kind, id, namespace, type_name, severity, status, action_key,"
@@ -596,14 +669,27 @@ def _select(
 
 
 def page(
-    scope: Scope, *, sort: str = "severity", direction: str = "asc", number: int = 1
+    scope: Scope,
+    *,
+    sort: str = "severity",
+    direction: str = "asc",
+    number: int = 1,
+    total: int | None = None,
+    attribution: ClientAttribution | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """One page of independent items in display order, and the total."""
-    total = count(scope)
+    if total is None:
+        total = count(scope, attribution=attribution)
     pages = max(1, -(-total // PAGE_SIZE))
     number = min(max(1, number), pages)
     rows = _select(
-        scope, sort=sort, direction=direction, limit=PAGE_SIZE, offset=(number - 1) * PAGE_SIZE
+        scope,
+        sort=sort,
+        direction=direction,
+        limit=PAGE_SIZE,
+        offset=(number - 1) * PAGE_SIZE,
+        batch_source_clients=attribution is None and _batch_source_clients_for(scope),
+        attribution=attribution,
     )
     return rows, total
 

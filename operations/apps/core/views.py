@@ -4165,6 +4165,12 @@ def findings_queue(request: HttpRequest) -> HttpResponse:
         request.session[_ISSUES_SESSION_VIEW] = parsed.view
     base = parsed.base
     status = base.status
+    is_export = wants_csv(request) or request.GET.get("format") == "devices_csv"
+    attribution = (
+        issue_selection.prepare_client_attribution(base)
+        if request.method == "GET" and not is_export and not parsed.explicit_taxonomy
+        else None
+    )
 
     def link(**changes) -> str:
         """A canonical Issues URL: current filters plus ``changes`` (None removes)."""
@@ -4214,7 +4220,7 @@ def findings_queue(request: HttpRequest) -> HttpResponse:
     elif reuse_fleet_counts:
         counts = fleet_counts  # unfiltered: the fleet summary is the same population
     else:
-        counts = issue_selection.counts(base)
+        counts = issue_selection.counts(base, attribution=attribution)
     shown_statuses = ("resolved",) if status == "resolved" else ("open", "paused")
 
     def bucket(type_names, severity=""):
@@ -4306,7 +4312,7 @@ def findings_queue(request: HttpRequest) -> HttpResponse:
     except (TypeError, ValueError):
         page_number = 1
 
-    if wants_csv(request) or request.GET.get("format") == "devices_csv":
+    if is_export:
         export_scope = (
             leaf if parsed.explicit_taxonomy or base.related_to else base.narrowed(types=None)
         )
@@ -4343,8 +4349,20 @@ def findings_queue(request: HttpRequest) -> HttpResponse:
                 cur.execute("SHOW jit")
                 previous_jit = cur.fetchone()[0]
                 cur.execute("SET LOCAL jit = off")
+                # The header already counted this exact flat selection. A
+                # narrower leaf must rank shared actions within its own scope.
+                known_total = None
+                if leaf == base and not base.related_to:
+                    known_total = sum(
+                        n for (_type, _severity, state), n in counts.items() if state == status
+                    )
                 items, total = issue_selection.page(
-                    leaf, sort=sort, direction=direction, number=page_number
+                    leaf,
+                    sort=sort,
+                    direction=direction,
+                    number=page_number,
+                    total=known_total,
+                    attribution=attribution,
                 )
                 cur.execute("SELECT set_config('jit', %s, true)", [previous_jit])
         else:

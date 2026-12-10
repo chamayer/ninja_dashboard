@@ -2,6 +2,12 @@
 
 All notable changes in this project follow [Semantic Versioning](https://semver.org/).
 
+## [0.144.49] — 2026-12-09 — Speed up client-filtered Issues
+
+- Resolve source-record client ownership once for broad client-filtered Issues
+  pages. Read counts and paginated rows from the same database snapshot.
+- This release adds no migrations.
+
 ## [0.144.48] — 2026-12-02 — Clear confirmed empty Ninja software inventory
 
 - Confirm an empty software list for a specific Ninja device before retiring

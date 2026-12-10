@@ -6,6 +6,7 @@ from django.conf import settings
 from django.db import connection, transaction
 from django.http import Http404, HttpRequest, HttpResponse
 
+from .csv_export import wants_csv
 from .db.tenant import DEFAULT_TENANT_ID, TenantGUCAssertionWrapper, set_local_tenant
 from .models import Client
 
@@ -53,11 +54,18 @@ class TenantMiddleware:
 
         already_atomic = connection.in_atomic_block
         with transaction.atomic():
-            if (
-                not already_atomic
-                and request.path_info == "/inventory/computers/"
+            consistent_coverage = (
+                request.path_info == "/inventory/computers/"
                 and getattr(settings, "COVERAGE_MAINTAINED_READER", False)
-            ):
+            )
+            consistent_issues = (
+                request.path_info == "/findings/"
+                and request.method == "GET"
+                and bool((request.GET.get("client") or "").strip())
+                and request.GET.get("format") != "devices_csv"
+                and not wants_csv(request)
+            )
+            if not already_atomic and (consistent_coverage or consistent_issues):
                 with connection.cursor() as cursor:
                     cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             set_local_tenant(tenant_id)
