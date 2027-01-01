@@ -2,6 +2,16 @@
 
 All notable changes in this project follow [Semantic Versioning](https://semver.org/).
 
+## [0.145.0] — 2027-01-01 — Add the runner service
+
+- Add `operations-runner`, a separate container for scheduled jobs that do not
+  use Operations data. It has its own network, settings folder and volume, and
+  no Postgres access or published ports.
+- Jobs run one copy at a time with a time limit and one retry, and a missed run
+  is caught up after a restart. Jobs start in preview mode. The only job so far
+  is a daily self-check.
+- This release adds no migrations.
+
 ## [0.144.49] — 2026-12-09 — Speed up client-filtered Issues
 
 - Resolve source-record client ownership once for broad client-filtered Issues

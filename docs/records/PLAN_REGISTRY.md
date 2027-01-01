@@ -1,5 +1,19 @@
 # Plan registry
 
+## PLAN-058 — Runner service
+
+- Scope: Separate compose service for jobs that do not use Operations data: monthly domain inventory, and the Ninja policy and script syncs moved from AMR-BP-APP01.
+- Status: active
+- Defined: 2026-12-31
+- Started: 2027-01-01
+- Completed: —
+- Blueprint: runner/PLAN.md
+- Source: runner/PLAN.md
+- Section: PLAN-058 — Runner service
+- Related plans: None overlapping. Does not change Operations Jobs, schema or readers.
+- Resume gate: Settings folder on am-ch-01 before the first push; each later phase needs its own approval, and commit and push are approved separately because a push deploys.
+- Last checked: 2027-01-01 (phase 2 service built and tested on am-ch-01 as 0.145.0; not deployed).
+
 ## PLAN-056 — Platform performance recovery
 
 - Scope: Single platform performance recovery plan: inventory, diagnosis, requirement review, approved remediation, release and platform-wide verification across Operations, ingest, Jobs, Postgres and host resources.

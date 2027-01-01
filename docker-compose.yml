@@ -155,6 +155,32 @@ services:
       postgres:
         condition: service_healthy
 
+  # ───────────────────────────────────────────────────────────────────
+  # runner — scheduled jobs that do not use Operations data (PLAN-058).
+  # Built only from ./runner. No ports, no Postgres access.
+  # See runner/README.md.
+  # ───────────────────────────────────────────────────────────────────
+  runner:
+    build:
+      context: ./runner
+    container_name: operations-runner
+    restart: unless-stopped
+    # Reaps processes that a job leaves behind.
+    init: true
+    # Must exceed runner.engine.STOP_GRACE.
+    stop_grace_period: 30s
+    networks:
+      - runner
+    volumes:
+      # Its own settings folder; no other service mounts it.
+      - /amr-ch-01_data/operations-runner:/settings:ro
+      - runner-data:/data
+
+# The runner has its own network, so it cannot reach Postgres or ingest.
+networks:
+  runner:
+    name: operations-runner
+
 # ── Named volumes ────────────────────────────────────────────────────
 # Auto-managed (NOT external: true). Survives normal stack ops
 # (Portainer "stop", "redeploy", `docker compose down`). Only
@@ -163,3 +189,5 @@ services:
 # real data to protect (see TODO.md).
 volumes:
   postgres-data:
+  runner-data:
+    name: operations-runner-data

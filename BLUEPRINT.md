@@ -19,6 +19,8 @@ validation results, or completed-plan summaries here.
 
 ## Next action — active plan routing
 
+- **PLAN-058 — active, runner service.** Next: settings folder on `am-ch-01`, then push approval for 0.145.0. See the [plan](runner/PLAN.md).
+
 - **PLAN-056 — active, platform performance recovery.** Next: assess maintained Coverage availability/concurrency and remaining filter gates before cutover. Publication succeeded; reader disabled. See the [handoff](docs/plans/PLAN-056-platform-performance-assessment.md) and [Operations checkpoint](operations/BLUEPRINT.md).
 
 - **PLAN-026 — active, approval-gated.** PLAN-025 is complete; next obtain
